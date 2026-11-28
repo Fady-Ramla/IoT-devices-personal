@@ -146,6 +146,13 @@ from zero_trust.zero_trust_decision import ZeroTrustDecision
 from topology_monitor import EventRerouteHost, EventPacketInObserved
 import uuid
 
+# SHADOW_FLOW_API_INTEGRATION_V1
+# Shadow API telemetry only; enforcement remains separately gated.
+try:
+    from shadow_api_client import submit_flow_live
+except ImportError:
+    submit_flow_live = None
+
 
 # =============================================================
 # CONSTANTS
@@ -857,6 +864,19 @@ class TrafficMonitorMerged(
         self.flow_request_sequence = 0
         self.flow_used_xids = {}
 
+        # Independent telemetry run; never creates or changes
+        # active_run.json and never writes Dataset CSV files.
+        self.shadow_live_run = {
+            "run_id": str(uuid.uuid4()),
+            "generation": 0,
+            "state": "active",
+            "datapaths": {},
+            "last_sequence": {},
+            "final_done": set(),
+            "pending_final": {},
+            "shadow_live_only": True,
+        }
+
         # -----------------------------------------------------
         # WSGI registration
         # -----------------------------------------------------
@@ -1557,25 +1577,87 @@ class TrafficMonitorMerged(
             # Write feature row.
             # -------------------------------------------------
 
-            self._write_flow_feature_locked([
-                now,
-                dpid,
-                src_ip,
-                dst_ip,
-                src_port,
-                dst_port,
-                protocol,
-                stat.priority,
-                packet_count,
-                byte_count,
-                packet_rate,
-                byte_rate,
-                duration_sec,
-                byte_count / max(packet_count, 1),
-                0, 0, 0, 0, 0.0, 0.0, 0, 0,
-                float(protocol == 6), float(protocol == 17), float(protocol == 1),
-                "switch_flow_stats", src_mac, dst_mac
-            ], run)
+            if run.get("shadow_live_only"):
+                # A Shadow-only poll is telemetry, not a Dataset row.
+                flow_row_written = True
+            else:
+                flow_row_written = self._write_flow_feature_locked([
+                    now,
+                    dpid,
+                    src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                    protocol,
+                    stat.priority,
+                    packet_count,
+                    byte_count,
+                    packet_rate,
+                    byte_rate,
+                    duration_sec,
+                    byte_count / max(packet_count, 1),
+                    0, 0, 0, 0, 0.0, 0.0, 0, 0,
+                    float(protocol == 6), float(protocol == 17), float(protocol == 1),
+                    "switch_flow_stats", src_mac, dst_mac
+                ], run)
+
+            # Submit only real interval deltas for supported IP protocols.
+            # The Shadow client performs its own payload validation and audit.
+            try:
+                protocol_number = int(protocol)
+            except (TypeError, ValueError):
+                protocol_number = -1
+
+            if (
+                flow_row_written
+                and submit_flow_live is not None
+                and os.environ.get("SHADOW_API_LIVE") == "1"
+                and protocol_number in (1, 6, 17)
+                and src_ip
+                and dst_ip
+                and packet_delta > 0
+                and time_delta > 0
+            ):
+                try:
+                    if protocol_number == 1:
+                        destination_port = 0
+                    else:
+                        destination_port = int(dst_port)
+                        if not 1 <= destination_port <= 65535:
+                            raise ValueError("Invalid TCP/UDP destination port")
+
+                    protocol_name = {
+                        1: "icmp",
+                        6: "tcp",
+                        17: "udp",
+                    }[protocol_number]
+
+                    submit_flow_live({
+                        "run_id": run["run_id"],
+                        "observation_id": "%s_switch_%d_%s" % (
+                            run["run_id"], dpid, uuid.uuid4().hex
+                        ),
+                        "src_ip": str(src_ip),
+                        "dst_ip": str(dst_ip),
+                        "dst_port": destination_port,
+                        "protocol": protocol_name,
+                        "ip_proto": protocol_number,
+                        "packet_count": int(packet_delta),
+                        "byte_count": int(max(byte_delta, 0)),
+                        "packet_rate": float(packet_rate),
+                        "byte_rate": float(byte_rate),
+                        "duration_sec": float(max(time_delta, 0.001)),
+                        "switch_dpid": int(dpid),
+                        "priority": int(stat.priority),
+                    })
+                except (TypeError, ValueError) as exc:
+                    self.logger.debug(
+                        "Shadow FlowStats observation skipped: %s", exc
+                    )
+                except Exception:
+                    self.logger.exception(
+                        "Shadow FlowStats submission failed"
+                    )
     def _flush_packet_flow_windows_locked(self, run=None):
         """Flush windows while dataset_lock is already held."""
         for key, state in list(self.packet_flow_windows.items()):
@@ -2655,61 +2737,168 @@ class TrafficMonitorMerged(
             hub.sleep(FLOW_POLL_INTERVAL)
     def _request_flow_stats(self, datapath):
         with self.dataset_lock:
-            run = self.dataset_run
-            if (not run or run["state"] != "active"
-                    or self.dataset_error or self.dataset_closed):
+            if self.dataset_closed:
                 return None
+
             if self.datapaths.get(datapath.id) is not datapath:
                 return None
-            owner = run["datapaths"].get(datapath.id)
-            if owner is None:
+
+            dataset_run = self.dataset_run
+
+            if dataset_run and dataset_run.get("state") == "active":
+                # Preserve the existing fail-closed Dataset behavior.
+                if self.dataset_error:
+                    return None
+                run = dataset_run
+
+            elif dataset_run and dataset_run.get("state") == "draining":
+                # Let the Dataset final snapshots finish before starting
+                # a separate Shadow-only polling stream.
+                return None
+
+            else:
+                if (
+                    os.environ.get("SHADOW_API_LIVE") != "1"
+                    or os.environ.get("SHADOW_API_CONTINUOUS") != "1"
+                ):
+                    return None
+                run = self.shadow_live_run
+
+            if run is self.shadow_live_run:
+                # A reconnect may replace a datapath while telemetry is live.
+                previous = run["datapaths"].get(datapath.id)
+                if previous is not None and previous is not datapath:
+                    for pending, item in list(self.flow_requests.items()):
+                        if (
+                            item["run"] is run
+                            and item["datapath"] is previous
+                        ):
+                            self.flow_requests.pop(pending, None)
+
                 run["datapaths"][datapath.id] = datapath
-            elif owner is not datapath:
-                run["drain_errors"][str(datapath.id)] = "Datapath reconnected during run"
+
+            else:
+                # Keep the original strict Dataset datapath ownership checks.
+                owner = run["datapaths"].get(datapath.id)
+                if owner is None:
+                    run["datapaths"][datapath.id] = datapath
+                elif owner is not datapath:
+                    run["drain_errors"][str(datapath.id)] = (
+                        "Datapath reconnected during run"
+                    )
+                    return None
+
+            # Bound pending polls: one multipart request per connection/run.
+            if any(
+                item["datapath"] is datapath and item["run"] is run
+                for item in self.flow_requests.values()
+            ):
                 return None
-            # Bound pending polls: one multipart request per connection.
-            if any(r["datapath"] is datapath and r["run"] is run
-                   for r in self.flow_requests.values()):
-                return None
+
             return self._request_flow_stats_locked(datapath, run)
+
     @handler.set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
     def flow_stats_reply_handler(self, ev):
         msg = ev.msg
         datapath = msg.datapath
         key = (id(datapath), msg.xid)
+
         with self.dataset_lock:
             owner = self.flow_requests.get(key)
-            run = self.dataset_run
-            if (not owner or owner["datapath"] is not datapath
-                    or owner["run"] is not run or not run
-                    or (owner["run_id"], owner["generation"]) != (run["run_id"], run["generation"])
-                    or run["state"] not in ("active", "draining")
-                    or self.dataset_error or self.dataset_closed):
-                return  # unsolicited, stale generation/run, or closed collection
+
+            if not owner or owner["datapath"] is not datapath:
+                return
+
+            run = owner["run"]
+            shadow_only = run is self.shadow_live_run
+
+            if shadow_only:
+                dataset_run = self.dataset_run
+                dataset_busy = (
+                    dataset_run is not None
+                    and dataset_run.get("state") in ("active", "draining")
+                )
+
+                shadow_valid = (
+                    run["state"] == "active"
+                    and (owner["run_id"], owner["generation"])
+                    == (run["run_id"], run["generation"])
+                    and os.environ.get("SHADOW_API_LIVE") == "1"
+                    and os.environ.get("SHADOW_API_CONTINUOUS") == "1"
+                    and not self.dataset_closed
+                    and not dataset_busy
+                    and self.datapaths.get(datapath.id) is datapath
+                    and run["datapaths"].get(datapath.id) is datapath
+                )
+
+                if not shadow_valid:
+                    self.flow_requests.pop(key, None)
+                    return
+
+            else:
+                # Original Dataset ownership and lifecycle checks.
+                current_run = self.dataset_run
+                if (
+                    run is not current_run
+                    or not current_run
+                    or (owner["run_id"], owner["generation"])
+                    != (current_run["run_id"], current_run["generation"])
+                    or current_run["state"] not in ("active", "draining")
+                    or self.dataset_error
+                    or self.dataset_closed
+                ):
+                    return  # unsolicited, stale generation/run, or closed collection
+
             owner["body"].extend(msg.body)
+
             if msg.flags & datapath.ofproto.OFPMPF_REPLY_MORE:
-                return  # no delta and no drain completion before the last part
+                return  # wait for the final multipart reply
+
             self.flow_requests.pop(key, None)
             dpid = datapath.id
-            if dpid in run["final_done"]:
+
+            if not shadow_only and dpid in run["final_done"]:
                 return
+
             if owner["sequence"] > run["last_sequence"].get(dpid, -1):
                 try:
-                    self._process_flow_stats_locked(datapath, owner["body"], run)
+                    self._process_flow_stats_locked(
+                        datapath, owner["body"], run
+                    )
                     run["last_sequence"][dpid] = owner["sequence"]
+
                 except Exception as exc:
-                    self.dataset_error = "FlowStats processing/write failed: %s" % exc
-                    self.logger.exception("FlowStats processing failed")
+                    if not shadow_only:
+                        self.dataset_error = (
+                            "FlowStats processing/write failed: %s" % exc
+                        )
+                        self.logger.exception(
+                            "FlowStats processing failed"
+                        )
+                    else:
+                        self.logger.exception(
+                            "Shadow-only FlowStats processing failed"
+                        )
                     return
-            if owner["final"] and run["pending_final"].get(dpid) == key:
+
+            if (
+                not shadow_only
+                and owner["final"]
+                and run["pending_final"].get(dpid) == key
+            ):
                 run["pending_final"].pop(dpid)
                 run["final_done"].add(dpid)
-                # Older polls can neither alter the baseline nor write after
-                # this connection's final snapshot, even if delivered later.
+
+                # Older polls cannot write after the final snapshot.
                 for pending, item in list(self.flow_requests.items()):
-                    if item["run"] is run and item["datapath"] is datapath:
+                    if (
+                        item["run"] is run
+                        and item["datapath"] is datapath
+                    ):
                         self.flow_requests.pop(pending, None)
+
                 self._maybe_finish_dataset_run_locked(run)
+
     def _write_packet_feature(self, row, run=None):
         with self.dataset_lock:
             if (run is None or self.dataset_run is not run or run["state"] != "active"

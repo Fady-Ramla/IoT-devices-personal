@@ -18,7 +18,7 @@
 #
 #   Physical graph     = what physically exists (LLDP reality)
 #   Operational graph  = what routing/CLFF may currently use
-#                        (physical minus isolated links)
+#                        (physical minus physical and security-isolated links)
 # ================================================================
 
 import ipaddress
@@ -293,6 +293,12 @@ class TopologyMonitor(app_manager.RyuApp):
 
         # Links temporarily removed from routing (sorted tuples).
         self.isolated_links = set()
+
+        # Logical quarantine owned by Security BLOCKs, independent of
+        # physically isolated links so UNBLOCK cannot revive a real failure.
+        # edge -> set of device MACs that currently quarantine the edge.
+        self.security_quarantined_links = {}
+        self.security_original_flow_paths = {}
 
         # Physical links, sorted tuples.
         self.edges = set()
@@ -2005,11 +2011,120 @@ class TopologyMonitor(app_manager.RyuApp):
 
         self.operational_graph = self.graph.copy()
 
-        for edge in self.isolated_links:
+        unavailable = set(self.isolated_links)
+        unavailable.update(self.security_quarantined_links)
+        for edge in unavailable:
             if self.operational_graph.has_edge(*edge):
                 self.operational_graph.remove_edge(*edge)
 
         self.path_engine.set_graph(self.operational_graph)
+
+    def _device_active_flow_links(self, mac):
+        """Return switch links used by active flows involving a device."""
+        links = set()
+        for flow in self.active_flows.values():
+            if not isinstance(flow, dict):
+                continue
+            if mac not in (flow.get("src_mac"), flow.get("dst_mac")):
+                continue
+            path = flow.get("path") or []
+            for index in range(len(path) - 1):
+                try:
+                    edge = tuple(sorted((int(path[index]), int(path[index + 1]))))
+                except (TypeError, ValueError):
+                    continue
+                if edge[0] != edge[1]:
+                    links.add(edge)
+        return links
+
+    def _quarantine_device_flow_links(self, mac, record):
+        """Logically fail host-flow links and reroute innocent flows."""
+        links = self._device_active_flow_links(mac)
+        record["security_quarantined_links"] = [list(edge) for edge in sorted(links)]
+        for flow_id, flow in self.active_flows.items():
+            if not isinstance(flow, dict):
+                continue
+            if mac in (flow.get("src_mac"), flow.get("dst_mac")):
+                continue
+            if self._path_uses_failed_link(flow.get("path") or [], links):
+                self.security_original_flow_paths.setdefault(
+                    flow_id, list(flow.get("path") or [])
+                )
+        for edge in links:
+            self.security_quarantined_links.setdefault(edge, set()).add(mac)
+        if links:
+            self._rebuild_operational_graph()
+            record["security_reroute_result"] = self.reroute_active_flows(
+                failed_links=links
+            )
+        else:
+            record["security_reroute_result"] = {
+                "success": True, "rerouted": 0, "failed": 0
+            }
+        return set(links)
+
+    def _restore_device_flow_links(self, mac, record):
+        """Restore eligible links and return displaced flows when possible."""
+        links = {
+            tuple(sorted((int(edge[0]), int(edge[1]))))
+            for edge in record.get("security_quarantined_links", [])
+            if isinstance(edge, (list, tuple)) and len(edge) == 2
+        }
+        for edge in links:
+            owners = self.security_quarantined_links.get(edge)
+            if owners is None:
+                continue
+            owners.discard(mac)
+            if not owners:
+                self.security_quarantined_links.pop(edge, None)
+        if links:
+            self._rebuild_operational_graph()
+        restored, skipped, failed = [], [], []
+        for flow_id, old_path in list(self.security_original_flow_paths.items()):
+            flow = self.active_flows.get(flow_id)
+            if not isinstance(flow, dict):
+                skipped.append(flow_id)
+                continue
+            src_mac, dst_mac = flow.get("src_mac"), flow.get("dst_mac")
+            if ((src_mac and self.is_device_blocked(src_mac)) or
+                    (dst_mac and self.is_device_blocked(dst_mac))):
+                skipped.append(flow_id)
+                continue
+            path_edges = {
+                tuple(sorted((int(old_path[i]), int(old_path[i + 1]))))
+                for i in range(len(old_path) - 1)
+            }
+            if any(not self.operational_graph.has_edge(*edge) for edge in path_edges):
+                skipped.append(flow_id)
+                continue
+            src_location = self.host_location.get(src_mac)
+            dst_location = self.host_location.get(dst_mac)
+            if not src_location or not dst_location:
+                skipped.append(flow_id)
+                continue
+            try:
+                installed = self._install_path(
+                    old_path, src_mac, dst_mac, flow.get("vlan_id"),
+                    dst_location=dst_location,
+                )
+            except Exception:
+                self.logger.exception(
+                    "SECURITY UNBLOCK: failed to restore flow=%s", flow_id
+                )
+                installed = False
+            if installed:
+                previous_path = list(flow.get("path") or [])
+                self._record_path_history(
+                    flow_id, flow, previous_path, old_path,
+                    "security_unblock_restore",
+                )
+                flow["path"] = list(old_path)
+                restored.append(flow_id)
+                self.security_original_flow_paths.pop(flow_id, None)
+            else:
+                failed.append(flow_id)
+        return {"success": not failed, "restored": restored,
+                "skipped": skipped, "failed": failed}
 
     def update_link_metric(
         self,
@@ -3592,9 +3707,10 @@ class TopologyMonitor(app_manager.RyuApp):
             dst_ip = flow.get("dst_ip")
             old_path = flow.get("path") or []
 
-            if src_mac and self.is_device_blocked(src_mac):
+            if ((src_mac and self.is_device_blocked(src_mac)) or
+                    (dst_mac and self.is_device_blocked(dst_mac))):
                 self.logger.info(
-                    "SELF-HEALING: keeping blocked-source flow=%s blocked",
+                    "SELF-HEALING: keeping blocked-endpoint flow=%s blocked",
                     flow_id,
                 )
                 continue
@@ -3807,6 +3923,7 @@ class TopologyMonitor(app_manager.RyuApp):
 
     def remove_active_flow(self, flow_id):
         self.active_flows.pop(flow_id, None)
+        self.security_original_flow_paths.pop(flow_id, None)
         self.congestion_last_reroute.pop(flow_id, None)
 
     def clear_all_flows(self):
@@ -3844,6 +3961,10 @@ class TopologyMonitor(app_manager.RyuApp):
             "switches": sorted(self.graph.nodes()),
             "links": [list(e) for e in sorted(self.edges)],
             "isolated_links": [list(e) for e in sorted(self.isolated_links)],
+            "security_quarantined_links": [
+                {"link": list(edge), "blocked_by": sorted(owners)}
+                for edge, owners in sorted(self.security_quarantined_links.items())
+            ],
             "operational_links": [
                 list(e) for e in sorted(self.operational_graph.edges())],
             "path_engine": self.get_path_engine_status(),
@@ -5219,9 +5340,27 @@ class TopologyMonitor(app_manager.RyuApp):
                                 result.get("status")
                             )
                     else:
-                        self._install_device_block_rule(
-                            datapath, block_mac
+                        parser = datapath.ofproto_parser
+                        ofproto = datapath.ofproto
+                        flow_mod = parser.OFPFlowMod(
+                            datapath=datapath,
+                            table_id=0,
+                            priority=DEVICE_BLOCK_PRIORITY,
+                            match=parser.OFPMatch(eth_src=block_mac),
+                            instructions=[
+                                parser.OFPInstructionActions(
+                                    ofproto.OFPIT_APPLY_ACTIONS, []
+                                )
+                            ],
                         )
+                        result = self._send_security_flow_batch(
+                            datapath, [flow_mod]
+                        )
+                        if not result.get("success"):
+                            raise RuntimeError(
+                                "MAC block not confirmed: %s" %
+                                result.get("status")
+                            )
 
                 confirmed.append(int(datapath.id))
 
@@ -5269,20 +5408,37 @@ class TopologyMonitor(app_manager.RyuApp):
 
         success = not failed
 
+        security_routes = None
+        if success:
+            self._quarantine_device_flow_links(mac, record)
+            security_routes = dict(record.get("security_reroute_result") or {})
+            if not security_routes.get("success", False):
+                self.logger.error(
+                    "BLOCK_DEVICE %s enforced, but innocent-flow reroute "
+                    "was incomplete: %s", mac, security_routes
+                )
+
         self.logger.warning(
             "BLOCK_DEVICE %s ip=%s switches=%s failed=%s request_id=%s reason=%s",
             mac, ip, confirmed, failed, request_id, reason
         )
 
         return {
-            "success": success,
-            "status": "executed" if success else "partial_failure",
+            "success": success and not (
+                security_routes and not security_routes.get("success", False)
+            ),
+            "status": (
+                "partial_failure" if success and security_routes and
+                not security_routes.get("success", False) else
+                ("executed" if success else "partial_failure")
+            ),
             "action": "BLOCK_DEVICE",
             "mac": mac,
             "ip": ip,
             "switches": confirmed,
             "failed_switches": failed,
             "vip_takeover": vip_result,
+            "security_routes": security_routes,
             "request_id": request_id,
         }
 
@@ -5475,6 +5631,7 @@ class TopologyMonitor(app_manager.RyuApp):
 
             # All six switches confirmed removal.
             self.blocked_devices.pop(mac, None)
+            route_restore = self._restore_device_flow_links(mac, record or {})
 
             self.logger.info(
                 "UNBLOCK_DEVICE h38 %s ip=%s confirmed_switches=%s "
@@ -5493,47 +5650,72 @@ class TopologyMonitor(app_manager.RyuApp):
                 "mac": mac,
                 "ip": target_ip,
                 "switches": sorted(expected_switches),
+                "security_routes": route_restore,
                 "request_id": request_id,
             }
 
-        # Existing ordinary-device behavior: intentionally unchanged.
+        # Ordinary endpoints use confirmed OpenFlow delete/rollback batches.
         datapaths = list(self.datapaths.values())
+        delete_failed = []
+        for datapath in datapaths:
+            parser = datapath.ofproto_parser
+            ofproto = datapath.ofproto
+            messages = [
+                parser.OFPFlowMod(
+                    datapath=datapath,
+                    command=ofproto.OFPFC_DELETE_STRICT,
+                    table_id=0,
+                    priority=DEVICE_BLOCK_PRIORITY,
+                    out_port=ofproto.OFPP_ANY,
+                    out_group=ofproto.OFPG_ANY,
+                    match=parser.OFPMatch(eth_src=block_mac),
+                )
+                for block_mac in block_macs
+            ]
+            result = self._send_security_flow_batch(datapath, messages)
+            if not result.get("success"):
+                delete_failed.append(int(datapath.id))
 
-        try:
+        if delete_failed:
+            restore_failed = []
             for datapath in datapaths:
-                for block_mac in block_macs:
-                    self._delete_device_block_rule(
-                        datapath, block_mac
+                parser = datapath.ofproto_parser
+                ofproto = datapath.ofproto
+                messages = [
+                    parser.OFPFlowMod(
+                        datapath=datapath,
+                        table_id=0,
+                        priority=DEVICE_BLOCK_PRIORITY,
+                        match=parser.OFPMatch(eth_src=block_mac),
+                        instructions=[
+                            parser.OFPInstructionActions(
+                                ofproto.OFPIT_APPLY_ACTIONS, []
+                            )
+                        ],
                     )
-
-        except Exception:
-            self.logger.exception(
-                "Failed to remove device block for %s; restoring block rules",
-                mac
-            )
-
-            for datapath in datapaths:
-                for block_mac in block_macs:
-                    try:
-                        self._install_device_block_rule(
-                            datapath, block_mac
-                        )
-                    except Exception:
-                        self.logger.exception(
-                            "Failed to restore device block on s%d for %s",
-                            datapath.id, block_mac
-                        )
-
+                    for block_mac in block_macs
+                ]
+                result = self._send_security_flow_batch(datapath, messages)
+                if not result.get("success"):
+                    restore_failed.append(int(datapath.id))
             return {
                 "success": False,
-                "status": "partial_failure",
+                "status": (
+                    "unblock_failed_block_restored" if not restore_failed
+                    else "unblock_failed_rollback_incomplete"
+                ),
                 "action": "UNBLOCK_DEVICE",
                 "mac": mac,
                 "ip": ip,
+                "delete_failed_switches": sorted(delete_failed),
+                "restore_failed_switches": sorted(restore_failed),
                 "request_id": request_id,
             }
 
         self.blocked_devices.pop(mac, None)
+        route_restore = self._restore_device_flow_links(mac, record or {})
+
+        route_restore_success = bool(route_restore.get("success", False))
 
         self.logger.info(
             "UNBLOCK_DEVICE %s ip=%s request_id=%s reason=%s",
@@ -5541,12 +5723,13 @@ class TopologyMonitor(app_manager.RyuApp):
         )
 
         return {
-            "success": True,
-            "status": "executed",
+            "success": route_restore_success,
+            "status": "executed" if route_restore_success else "partial_failure",
             "action": "UNBLOCK_DEVICE",
             "mac": mac,
             "ip": ip,
             "switches": [dp.id for dp in datapaths],
+            "security_routes": route_restore,
             "request_id": request_id,
         }
 

@@ -1336,7 +1336,7 @@ class RuntimeNetworkController(ControllerBase):
     def _load_balancer_stats_by_service():
         paths = {
             "dns": os.environ.get("SECUREIOT_DNS_LB_STATS_FILE", "/tmp/secureiot-lb-dns-stats.json"),
-            "http_api": os.environ.get("SECUREIOT_LB_STATS_FILE", "/var/tmp/secureiot-lb-stats.json"),
+            "http_api": os.environ.get("SECUREIOT_LB_STATS_FILE", "/tmp/secureiot-lb-http-stats.json"),
             "https": os.environ.get("SECUREIOT_HTTPS_LB_STATS_FILE", "/tmp/secureiot-lb-https-stats.json"),
             "ssh": os.environ.get("SECUREIOT_SSH_LB_STATS_FILE", "/tmp/secureiot-lb-ssh-stats.json"),
         }
