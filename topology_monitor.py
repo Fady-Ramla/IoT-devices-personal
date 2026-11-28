@@ -5632,6 +5632,10 @@ class TopologyMonitor(app_manager.RyuApp):
             # All six switches confirmed removal.
             self.blocked_devices.pop(mac, None)
             route_restore = self._restore_device_flow_links(mac, record or {})
+            route_restore_success = bool(
+                isinstance(route_restore, dict)
+                and route_restore.get("success", False)
+            )
 
             self.logger.info(
                 "UNBLOCK_DEVICE h38 %s ip=%s confirmed_switches=%s "
@@ -5644,8 +5648,10 @@ class TopologyMonitor(app_manager.RyuApp):
             )
 
             return {
-                "success": True,
-                "status": "executed",
+                "success": route_restore_success,
+                "status": (
+                    "executed" if route_restore_success else "partial_failure"
+                ),
                 "action": "UNBLOCK_DEVICE",
                 "mac": mac,
                 "ip": target_ip,

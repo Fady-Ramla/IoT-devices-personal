@@ -101,6 +101,7 @@ class FakeEthernetProtocol:
 
 class FlowHarness:
     VIP_TAKEOVER_PRIORITY = 49990
+    VIP_STEERING_PRIORITY = 50002
     VIP_FLOW_IDLE_TIMEOUT = 60
     VIP_FLOW_HARD_TIMEOUT = 300
     VIP_SERVICES = class_value("VIP_SERVICES")
@@ -360,12 +361,19 @@ class TopologyVipTakeoverTests(unittest.TestCase):
             rewrite_eth_dst="backend-mac")
         self.assertEqual(forward[0][1].match["ipv4_dst"], "10.10.20.100")
         self.assertEqual(forward[1][1].match["ipv4_dst"], "10.10.20.2")
-        self.assertEqual(forward[0][1].priority, 49991)
+        self.assertEqual(
+            forward[0][1].priority,
+            harness.VIP_STEERING_PRIORITY,
+        )
         reverse, _ = harness._vip_direction_flows(
             [2, 1], 22, 11, 20, "backend-mac", "client-mac", "client-mac",
             "10.10.20.2", "10.10.10.5", "10.10.10.5", 6,
             5000, 41000, rewrite_src="10.10.20.100",
             ip_src_rest="10.10.20.100")
+        self.assertEqual(
+            reverse[0][1].priority,
+            harness.VIP_STEERING_PRIORITY,
+        )
         self.assertEqual(reverse[0][1].match["ipv4_src"], "10.10.20.2")
         self.assertEqual(reverse[1][1].match["ipv4_src"], "10.10.20.100")
         self.assertEqual(reverse[0][1].match["ipv4_dst"], "10.10.10.5")

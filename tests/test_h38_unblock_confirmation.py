@@ -178,6 +178,14 @@ class H38UnblockHarness:
     def _record_firewall_event(self, result, reason=None):
         self.firewall_events.append((dict(result), reason))
 
+    def _restore_device_flow_links(self, mac, record):
+        return {
+            "success": True,
+            "restored": [],
+            "skipped": [],
+            "failed": [],
+        }
+
     def run_unblock(self, ip=LB_IP):
         return self.unblock_device(
             MAC,
@@ -357,7 +365,7 @@ class H38UnblockConfirmationTests(unittest.TestCase):
         self.assertEqual(harness.batches, [])
         self.assertEqual(harness.events, [("deactivate",)])
 
-    def test_ordinary_endpoint_keeps_existing_unblock_path(self):
+    def test_ordinary_endpoint_uses_confirmed_delete_batches(self):
         harness = H38UnblockHarness(target_ip="10.10.10.27")
 
         result = harness.run_unblock(ip="10.10.10.27")
@@ -366,12 +374,21 @@ class H38UnblockConfirmationTests(unittest.TestCase):
         self.assertEqual(result["status"], "executed")
         self.assertNotIn(MAC, harness.blocked_devices)
 
+        self.assertEqual(harness.ordinary_deletes, [])
+
+        expected = [("delete", dpid) for dpid in sorted(EXPECTED)]
         self.assertEqual(
-            harness.ordinary_deletes,
-            [(dpid, MAC) for dpid in sorted(EXPECTED)],
+            [(kind, dpid) for kind, dpid, _ in harness.batches],
+            expected,
         )
-        self.assertEqual(harness.batches, [])
-        self.assertEqual(harness.events, [])
+        self.assertEqual(harness.events, expected)
+
+        for kind, dpid, messages in harness.batches:
+            self.assertEqual(kind, "delete")
+            self.assertEqual(len(messages), 1)
+            self.assertEqual(messages[0].command, OFPFC_DELETE_STRICT)
+            self.assertEqual(messages[0].priority, DEVICE_BLOCK_PRIORITY)
+            self.assertEqual(messages[0].match, {"eth_src": MAC})
 
 
 if __name__ == "__main__":
