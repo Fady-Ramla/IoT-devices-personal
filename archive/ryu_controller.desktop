@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Ryu Controller
+Exec=/home/fady/start_ryu.sh
+Icon=utilities-terminal
+Terminal=true
+Type=Application
+Categories=Utility;

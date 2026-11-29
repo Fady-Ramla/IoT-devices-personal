@@ -1,0 +1,70 @@
+diff --git a/docs/ai-outbound-post-ar.md b/docs/ai-outbound-post-ar.md
+index baec4cb..7f5ce09 100644
+--- a/docs/ai-outbound-post-ar.md
++++ b/docs/ai-outbound-post-ar.md
+@@ -11,4 +11,4 @@
+   "features": {
+-    "src_port": "51514",
+-    "dst_port": "5000",
++    "src_port": 51514,
++    "dst_port": 5000,
+     "protocol": "tcp",
+@@ -47,3 +47,3 @@
+ 
+-القيم في الطلب مصدرها صف النافذة التي كتبها Ryu؛ بعض القيم قد تكون نصًا فارغًا إذا كانت غير معروفة أو متعددة داخل النافذة. `run_id` و`observation_id` وحقول IP/MAC وDPID ليست من خصائص النموذج، بل للسياق والتتبع.
++القيم في الطلب مصدرها صف النافذة التي كتبها Ryu. يرسل Ryu المنفذ المعروف كعدد صحيح، ويحوّل المنفذ الفارغ أو المتعدد إلى الرقم `0`؛ وهذا يطابق `New_Datasets/scripts/aggregate_packet_to_flow.py` الذي يعرّف `0` للمنفذ المتعدد أو غير المحدد. يظل CSV كما هو ويترك الخانة فارغة ليحافظ على معنى «غير وحيد/غامض». أما `run_id` و`observation_id` وحقول IP/MAC وDPID فهي للسياق والتتبع، وليست خصائص نموذج.
+ 
+diff --git a/mininet/test_ai_flow_poster.py b/mininet/test_ai_flow_poster.py
+index 06c7a20..841a1a1 100644
+--- a/mininet/test_ai_flow_poster.py
++++ b/mininet/test_ai_flow_poster.py
+@@ -133,2 +133,14 @@ class CaptureHandler(BaseHTTPRequestHandler):
+ class AIFlowPosterTest(unittest.TestCase):
++    def test_production_module_imports_http_helpers(self):
++        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
++        imported = {
++            (node.module, alias.name)
++            for node in ast.walk(tree)
++            if isinstance(node, ast.ImportFrom)
++            for alias in node.names
++        }
++        self.assertIn(("urllib.error", "URLError"), imported)
++        self.assertIn(("urllib.request", "Request"), imported)
++        self.assertIn(("urllib.request", "urlopen"), imported)
++
+     def test_payload_has_22_features_and_trace_context(self):
+@@ -143,2 +155,17 @@ class AIFlowPosterTest(unittest.TestCase):
+ 
++    def test_missing_ambiguous_ports_match_dataset_zero_encoding(self):
++        _, build_payload = load_subject()
++        record = {name: 0 for name in FLOW_HEADER}
++        record.update({"src_port": "", "dst_port": "5000"})
++        features = build_payload(record)["features"]
++        self.assertEqual(features["src_port"], 0)
++        self.assertIsInstance(features["src_port"], int)
++        self.assertEqual(features["dst_port"], 5000)
++        self.assertIsInstance(features["dst_port"], int)
++        record["src_port"] = "*"
++        record["dst_port"] = "not-a-port"
++        features = build_payload(record)["features"]
++        self.assertEqual(features["src_port"], 0)
++        self.assertEqual(features["dst_port"], 0)
++
+     def test_flow_writer_posts_packetin_windows_only_after_csv_write(self):
+diff --git a/mininet/traffic_monitor_merged.py b/mininet/traffic_monitor_merged.py
+index 039f87b..2806446 100644
+--- a/mininet/traffic_monitor_merged.py
++++ b/mininet/traffic_monitor_merged.py
+@@ -202,2 +202,12 @@ def build_ai_flow_payload(record):
+     features = {name: record.get(name, "") for name in AI_FEATURE_FIELDS}
++    # Match New_Datasets/scripts/aggregate_packet_to_flow.py: one unambiguous
++    # port is numeric; absent or multiple ports are represented as numeric 0.
++    for field in ("src_port", "dst_port"):
++        value = features.get(field)
++        try:
++            text = "" if value is None else str(value).strip()
++            port = 0 if text.lower() in ("", "none", "nan", "null", "*") else int(float(text))
++            features[field] = port if 0 <= port <= 65535 else 0
++        except (TypeError, ValueError, OverflowError):
++            features[field] = 0
+     context = {name: record.get(name, "") for name in AI_CONTEXT_FIELDS}

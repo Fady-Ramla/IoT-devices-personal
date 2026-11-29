@@ -1,0 +1,79 @@
+diff --git a/docs/07-core-switch-one-trunk.md b/docs/07-core-switch-one-trunk.md
+index b339c73..7efb5df 100644
+--- a/docs/07-core-switch-one-trunk.md
++++ b/docs/07-core-switch-one-trunk.md
+@@ -4,7 +4,7 @@
+ 
+ The design contains six OpenFlow switches: access switches `s1`, `s2`, `s4`, `s5`, `s6`, plus Core `s3`. The old IoT-access role of `s3` is removed, and the name `s3` is reused for the Core; it has no hosts. The current server-bearing switches are retained: `s1` (primary DNS and API), `s2` (HTTPS, SSH and load balancer), and `s5` (backup DNS/services and employees). Hosts `h5` through `h10` move to `s4`, alongside `h11` through `h16`.
+ 
+-The Linux node `gw` remains the Layer-3 gateway/firewall. Core `s3` is Layer 2 only. One physical Mininet link connects `gw-eth0` to `s3` as an 802.1Q trunk carrying VLANs 10, 20, 30, 40 and 50. The gateway creates Linux VLAN subinterfaces `gw-eth0.10` through `gw-eth0.50` and retains the current `.1/24` gateway address in each VLAN.
++The Linux node `gw` remains the Layer-3 gateway/firewall. Core `s3` is Layer 2 only. One physical Mininet link connects `gw-eth0` to `s3` as an 802.1Q trunk carrying VLANs 10, 20, 30, 40 and 50. The gateway creates Linux VLAN subinterfaces `gw-eth0.10` through `gw-eth0.50` and retains the current `.1/24` gateway address in each VLAN. Each subinterface is assigned a unique locally administered MAC address; this is required because TopologyMonitor currently treats a learned MAC as belonging to one VLAN.
+ 
+ ## Switch links
+ 
+diff --git a/mininet/configure_gateway.py b/mininet/configure_gateway.py
+index eba46a0..b55892f 100644
+--- a/mininet/configure_gateway.py
++++ b/mininet/configure_gateway.py
+@@ -21,6 +21,13 @@ GATEWAY_VLAN_INTERFACES = {
+     40: ("gw-eth0.40", "10.10.40.1/24"),
+     50: ("gw-eth0.50", "10.10.50.1/24"),
+ }
++GATEWAY_VLAN_MACS = {
++    10: "02:10:00:00:00:01",
++    20: "02:20:00:00:00:01",
++    30: "02:30:00:00:00:01",
++    40: "02:40:00:00:00:01",
++    50: "02:50:00:00:00:01",
++}
+ 
+ FORWARD_RULES = (
+     # Permit return traffic for connections admitted below.
+@@ -75,6 +82,14 @@ def configure_gateway(gateway):
+             "ip link add link %s name %s type vlan id %d"
+             % (GATEWAY_PARENT_INTERFACE, interface, vlan_id),
+         )
++        # Linux VLAN subinterfaces inherit the parent MAC by default. Give
++        # each VLAN a distinct local MAC because the controller validates
++        # learned MAC identities against a single VLAN at a time.
++        _run(
++            gateway,
++            "ip link set dev %s address %s"
++            % (interface, GATEWAY_VLAN_MACS[vlan_id]),
++        )
+         _run(gateway, "ip link set dev %s up" % interface)
+         _run(gateway, "ip addr flush dev %s" % interface)
+         _run(gateway, "ip addr replace %s dev %s" % (address, interface))
+diff --git a/mininet/test_core_switch_trunk.py b/mininet/test_core_switch_trunk.py
+index 22563df..7900532 100644
+--- a/mininet/test_core_switch_trunk.py
++++ b/mininet/test_core_switch_trunk.py
+@@ -14,6 +14,7 @@ from vlan_config_38host import HOSTS, INTER_SWITCH_LINKS, SWITCH_NAMES, VLAN_IDS
+ from configure_gateway import (  # noqa: E402
+     FORWARD_RULES,
+     GATEWAY_PARENT_INTERFACE,
++    GATEWAY_VLAN_MACS,
+     GATEWAY_VLAN_INTERFACES,
+     configure_gateway,
+ )
+@@ -109,6 +110,8 @@ class CoreSwitchTrunkTests(unittest.TestCase):
+     def test_gateway_is_one_parent_trunk_with_five_vlan_subinterfaces(self):
+         self.assertEqual(GATEWAY_PARENT_INTERFACE, "gw-eth0")
+         self.assertEqual(set(GATEWAY_VLAN_INTERFACES), set(VLAN_IDS))
++        self.assertEqual(set(GATEWAY_VLAN_MACS), set(VLAN_IDS))
++        self.assertEqual(len(set(GATEWAY_VLAN_MACS.values())), len(VLAN_IDS))
+         self.assertEqual(
+             GATEWAY_VLAN_INTERFACES,
+             {
+@@ -127,6 +130,11 @@ class CoreSwitchTrunkTests(unittest.TestCase):
+                 "ip link add link gw-eth0 name %s type vlan id %d"
+                 % (interface, vlan_id) in command for command in fake.commands
+             ))
++            self.assertTrue(any(
++                "ip link set dev %s address %s"
++                % (interface, GATEWAY_VLAN_MACS[vlan_id]) in command
++                for command in fake.commands
++            ))
+             self.assertTrue(any(
+                 "ip addr replace %s dev %s" % (address, interface) in command
+                 for command in fake.commands

@@ -1,0 +1,94 @@
+diff --git a/mininet/test_packetin_window_mac.py b/mininet/test_packetin_window_mac.py
+index 5f4fa6d..772996e 100644
+--- a/mininet/test_packetin_window_mac.py
++++ b/mininet/test_packetin_window_mac.py
+@@ -58,6 +58,7 @@ class PacketInWindowMacTest(unittest.TestCase):
+         self.subject.dataset_run = self.run
+         self.subject.packet_flow_windows = {}
+         self.subject.packet_flow_mac_observations = {}
++        self.subject.mac_to_ip = {}
+         self.subject._get_topology_monitor = lambda: SimpleNamespace(
+             ip_to_mac={
+                 "10.10.10.5": "00:00:00:00:00:06",
+@@ -124,6 +125,44 @@ class PacketInWindowMacTest(unittest.TestCase):
+         row = self.flush_row()
+         self.assertEqual(row[-2:], ["", ""])
+ 
++    def test_missing_destination_ip_map_uses_unique_known_endpoint_mac(self):
++        self.subject._get_topology_monitor = lambda: SimpleNamespace(
++            ip_to_mac={"10.10.10.5": "00:00:00:00:00:06"},
++            host_location={
++                "00:00:00:00:00:06": (4, 1),
++                "00:00:00:00:00:03": (1, 2),
++            },
++            mac_to_ip={"00:00:00:00:00:03": "10.10.20.2"},
++        )
++        self.subject._update_packet_flow_window(
++            100.0, self.run, 4, "10.10.10.5", "10.10.20.2",
++            51514, 5000, 6, 100, 0x02,
++            "00:00:00:00:00:06", "02:10:00:00:00:01"
++        )
++        row = self.flush_row()
++        self.assertEqual(row[-2:], ["00:00:00:00:00:06", "00:00:00:00:00:03"])
++
++    def test_untrusted_inter_switch_mac_is_not_used_as_endpoint(self):
++        self.subject._get_topology_monitor = lambda: SimpleNamespace(
++            ip_to_mac={},
++            host_location={"00:00:00:00:00:06": (4, 1)},
++            mac_to_ip={
++                "00:00:00:00:00:03": "10.10.20.2",
++                "00:00:00:00:00:06": "10.10.10.5",
++            },
++        )
++        self.subject.mac_to_ip = {
++            "00:00:00:00:00:03": "10.10.20.2",
++            "00:00:00:00:00:06": "10.10.10.5",
++        }
++        self.subject._update_packet_flow_window(
++            100.0, self.run, 4, "10.10.10.5", "10.10.20.2",
++            51514, 5000, 6, 100, 0x02,
++            "00:00:00:00:00:06", "02:10:00:00:00:01"
++        )
++        row = self.flush_row()
++        self.assertEqual(row[-2:], ["00:00:00:00:00:06", ""])
++
+ 
+ if __name__ == "__main__":
+     unittest.main(verbosity=2)
+diff --git a/traffic_monitor_merged.py b/traffic_monitor_merged.py
+index 4e70614..ab02e3a 100644
+--- a/traffic_monitor_merged.py
++++ b/traffic_monitor_merged.py
+@@ -2704,8 +2704,30 @@ class TrafficMonitorMerged(
+         name = {6: "tcp", 17: "udp", 1: "icmp"}.get(protocol, str(protocol))
+         topology = self._get_topology_monitor()
+         learned = getattr(topology, "ip_to_mac", {}) if topology is not None else {}
+-        src_mac = str(learned.get(src_ip, "") or "").lower()
+-        dst_mac = str(learned.get(dst_ip, "") or "").lower()
++        host_locations = getattr(topology, "host_location", {}) if topology is not None else {}
++        topology_mac_to_ip = getattr(topology, "mac_to_ip", {}) if topology is not None else {}
++        local_mac_to_ip = getattr(self, "mac_to_ip", {})
++
++        def endpoint_mac(ip):
++            # Prefer TopologyMonitor's IP map, but do not mistake an
++            # inter-switch/router MAC for the endpoint when host locations
++            # are available. Fall back to reverse learned maps only when
++            # they identify exactly one known endpoint MAC for this IP.
++            candidate = str(learned.get(ip, "") or "").lower()
++            known_hosts = {str(mac).lower() for mac in host_locations}
++            if candidate and (not known_hosts or candidate in known_hosts):
++                return candidate
++            candidates = {
++                str(mac).lower()
++                for mapping in (topology_mac_to_ip, local_mac_to_ip)
++                for mac, mapped_ip in mapping.items()
++                if str(mapped_ip) == str(ip)
++                and (not known_hosts or str(mac).lower() in known_hosts)
++            }
++            return next(iter(candidates)) if len(candidates) == 1 else ""
++
++        src_mac = endpoint_mac(src_ip)
++        dst_mac = endpoint_mac(dst_ip)
+         row = [end_time, dpid, src_ip, dst_ip,
+                next(iter(state["src_ports"])) if len(state["src_ports"]) == 1 else "",
+                next(iter(state["dst_ports"])) if len(state["dst_ports"]) == 1 else "",

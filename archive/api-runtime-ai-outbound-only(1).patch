@@ -1,0 +1,455 @@
+diff --git a/docs/ai-outbound-post-ar.md b/docs/ai-outbound-post-ar.md
+new file mode 100644
+index 0000000..baec4cb
+--- /dev/null
++++ b/docs/ai-outbound-post-ar.md
+@@ -0,0 +1,89 @@
++# إرسال packetin_window إلى API خارجي
++
++هذا التغيير يضيف إرسالًا اختياريًا من Ryu لصفوف `packetin_window` فقط. يبقى تسجيل CSV كما هو. الإرسال يتم في عامل خلفي بطابور محدود ومهلة قصيرة حتى لا ينتظر مسار معالجة Ryu رد الشبكة. لا تُقرأ استجابة التصنيف ولا تُنفّذ قرارات أمنية في هذه المرحلة؛ نجاح أي رد HTTP من فئة 2xx يعني أن المستقبل قبل الطلب فقط.
++
++## شكل الطلب
++
++يرسل Ryu طلب `POST` بترميز JSON. قسم `features` يحتوي 22 عمودًا من صف التدفق، بالترتيب نفسه الموجود في ترويسة CSV، من `src_port` إلى `source`. قسم `context` يحمل معلومات التتبع:
++
++```json
++{
++  "features": {
++    "src_port": "51514",
++    "dst_port": "5000",
++    "protocol": "tcp",
++    "priority": 0,
++    "packet_count": 3,
++    "byte_count": 180,
++    "packet_rate": 1.5,
++    "byte_rate": 90.0,
++    "duration_sec": 2.0,
++    "avg_packet_size": 60.0,
++    "syn_count": 1,
++    "ack_count": 1,
++    "rst_count": 0,
++    "fin_count": 0,
++    "syn_ack_ratio": 1.0,
++    "rst_ratio": 0.0,
++    "unique_dst_ports": 1,
++    "failed_connection_count": 0,
++    "tcp_fraction": 1.0,
++    "udp_fraction": 0.0,
++    "icmp_fraction": 0.0,
++    "source": "packetin_window"
++  },
++  "context": {
++    "run_id": "...",
++    "observation_id": "..._flow_00000001",
++    "timestamp": 1794487197.5,
++    "switch_dpid": 4,
++    "src_ip": "10.10.10.5",
++    "dst_ip": "10.10.20.2",
++    "src_mac": "00:00:00:00:00:06",
++    "dst_mac": "02:10:00:00:00:01"
++  }
++}
++```
++
++القيم في الطلب مصدرها صف النافذة التي كتبها Ryu؛ بعض القيم قد تكون نصًا فارغًا إذا كانت غير معروفة أو متعددة داخل النافذة. `run_id` و`observation_id` وحقول IP/MAC وDPID ليست من خصائص النموذج، بل للسياق والتتبع.
++
++## اختبار بمستقبل محلي
++
++شغّل المستقبل في طرفية:
++
++```bash
++cd ~/IoT-devices
++python3 mininet/mock_ai_receiver.py --port 5001
++```
++
++يستمع افتراضيًا على `127.0.0.1` فقط، ويطبع كل JSON مستلم ويرد `202` مع `{"received": true}`. لا تعرضه على الإنترنت؛ وظيفته اختبار محلي فقط.
++
++عند تشغيل Ryu، أضف متغير البيئة إلى أمر `sudo env`:
++
++```bash
++SECUREIOT_AI_API_URL=http://127.0.0.1:5001/predict
++```
++
++على سبيل المثال:
++
++```bash
++sudo env \
++  PYTHONPATH="$PWD/mininet:$PWD" \
++  SECUREIOT_ACTIVE_RUN_FILE="$PILOT_DIR/active_run.json" \
++  SECUREIOT_RAW_DATA_ROOT="$PILOT_DIR/raw" \
++  SECUREIOT_AI_API_URL=http://127.0.0.1:5001/predict \
++  /home/fady/.pyenv/versions/3.8.20/bin/ryu-manager \
++  --ofp-tcp-listen-port 6633 --observe-links \
++  traffic_monitor_merged topology_monitor
++```
++
++بعد تشغيل Mininet وبدء تسجيل تجربة عادية، يرسل Ryu كل صف `packetin_window` عند إغلاق نافذته (كل نحو 10 ثوانٍ) إلى المستقبل. راقب سجل `mock_ai_receiver.py` للتأكد من وصول `features` و`context`، وقارن `observation_id` وMAC مع ملف CSV.
++
++## إعدادات الإرسال
++
++- `SECUREIOT_AI_API_URL`: عنوان استقبال POST. إذا لم يُضبط، يبقى الإرسال معطّلًا.
++- `SECUREIOT_AI_API_TOKEN`: اختياري؛ إن وُجد يرسل `Authorization: Bearer ...`. لا تضع السر داخل Git أو سطر أوامر محفوظ في سجل مشترك.
++- `SECUREIOT_AI_POST_TIMEOUT`: مهلة الطلب بالثواني؛ الافتراضي 2، والحد الأعلى 10.
++- `SECUREIOT_AI_QUEUE_SIZE`: حد الطابور؛ الافتراضي 1000. إذا امتلأ، يسجل Ryu تحذيرًا ويتجاهل الإرسال الزائد بدل تعليق معالجة الشبكة.
++
++لما تصبح API البعيدة جاهزة، غيّر `SECUREIOT_AI_API_URL` إلى عنوان HTTPS العام مع المسار الصحيح. لو تستخدم ngrok، شغّل نفقه على جهاز خدمة الاستقبال، وليس على جهاز Ryu لمجرد إرسال الطلب. تحقق من حماية API قبل إرسال بيانات فعلية.
+diff --git a/mininet/mock_ai_receiver.py b/mininet/mock_ai_receiver.py
+new file mode 100644
+index 0000000..920b825
+--- /dev/null
++++ b/mininet/mock_ai_receiver.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""Local JSON receiver for testing Ryu outbound flow delivery without an AI model."""
++import argparse
++import json
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++
++class Receiver(BaseHTTPRequestHandler):
++    def do_POST(self):
++        if self.path != "/predict":
++            self.send_json(404, {"received": False, "error": "unknown path"})
++            return
++        try:
++            length = int(self.headers.get("Content-Length", "0"))
++            payload = json.loads(self.rfile.read(length).decode("utf-8"))
++        except (ValueError, UnicodeError):
++            self.send_json(400, {"received": False, "error": "invalid JSON"})
++            return
++        if not isinstance(payload, dict) or not isinstance(payload.get("features"), dict) or not isinstance(payload.get("context"), dict):
++            self.send_json(400, {"received": False, "error": "expected features and context objects"})
++            return
++        print(json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
++        self.send_json(202, {"received": True})
++
++    def send_json(self, status, data):
++        body = json.dumps(data).encode("utf-8")
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def log_message(self, fmt, *args):
++        print("mock receiver: " + (fmt % args), flush=True)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--host", default="127.0.0.1", help="listen address (default: localhost only)")
++    parser.add_argument("--port", type=int, default=5001)
++    args = parser.parse_args()
++    server = ThreadingHTTPServer((args.host, args.port), Receiver)
++    print("Mock AI receiver listening at http://%s:%d/predict" % (args.host, args.port), flush=True)
++    try:
++        server.serve_forever()
++    except KeyboardInterrupt:
++        print("Stopping mock AI receiver", flush=True)
++    finally:
++        server.server_close()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/mininet/test_ai_flow_poster.py b/mininet/test_ai_flow_poster.py
+new file mode 100644
+index 0000000..dfba3ee
+--- /dev/null
++++ b/mininet/test_ai_flow_poster.py
+@@ -0,0 +1,199 @@
++#!/usr/bin/env python3
++"""Offline/local integration test for the asynchronous AI JSON POST client."""
++import ast
++import json
++import logging
++import queue
++import threading
++import unittest
++import urllib.error
++import urllib.request
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++
++SOURCE = Path(__file__).with_name("traffic_monitor_merged.py")
++FLOW_HEADER = [
++    "run_id", "observation_id", "timestamp", "switch_dpid", "src_ip", "dst_ip",
++    "src_port", "dst_port", "protocol", "priority", "packet_count", "byte_count",
++    "packet_rate", "byte_rate", "duration_sec", "avg_packet_size", "syn_count",
++    "ack_count", "rst_count", "fin_count", "syn_ack_ratio", "rst_ratio",
++    "unique_dst_ports", "failed_connection_count", "tcp_fraction", "udp_fraction",
++    "icmp_fraction", "source", "src_mac", "dst_mac"
++]
++FEATURES = FLOW_HEADER[6:28]
++CONTEXT = ("run_id", "observation_id", "timestamp", "switch_dpid",
++           "src_ip", "dst_ip", "src_mac", "dst_mac")
++
++
++def load_subject():
++    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
++    target_class = next(node for node in tree.body
++                        if isinstance(node, ast.ClassDef)
++                        and node.name == "AIFlowPoster")
++    payload_builder = next(node for node in tree.body
++                           if isinstance(node, ast.FunctionDef)
++                           and node.name == "build_ai_flow_payload")
++    module = ast.fix_missing_locations(ast.Module(
++        body=[payload_builder, target_class], type_ignores=[]))
++    namespace = {
++        "AI_FEATURE_FIELDS": FEATURES,
++        "AI_CONTEXT_FIELDS": CONTEXT,
++        "AI_API_URL": "",
++        "AI_API_TOKEN": "",
++        "AI_POST_TIMEOUT": 2.0,
++        "AI_QUEUE_SIZE": 100,
++        "queue": queue,
++        "threading": threading,
++        "json": json,
++        "urllib": urllib,
++    }
++    exec(compile(module, str(SOURCE), "exec"), namespace)
++    return namespace["AIFlowPoster"], namespace["build_ai_flow_payload"]
++
++
++class NoopLock:
++    def __enter__(self):
++        return self
++
++    def __exit__(self, exc_type, exc_value, traceback):
++        return False
++
++
++class CapturingWriter:
++    def __init__(self):
++        self.rows = []
++
++    def writerow(self, row):
++        self.rows.append(row)
++
++
++class CapturingPoster:
++    def __init__(self):
++        self.payloads = []
++
++    def enqueue(self, payload):
++        self.payloads.append(payload)
++        return True
++
++
++def load_flow_writer():
++    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
++    monitor = next(node for node in tree.body
++                   if isinstance(node, ast.ClassDef)
++                   and node.name == "TrafficMonitorMerged")
++    method = next(node for node in monitor.body
++                  if isinstance(node, ast.FunctionDef)
++                  and node.name == "_write_flow_feature_locked")
++    module = ast.fix_missing_locations(ast.Module(
++        body=[ast.FunctionDef(
++            name="build_ai_flow_payload",
++            args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="record")],
++                               kwonlyargs=[], kw_defaults=[], defaults=[]),
++            body=[ast.Return(value=ast.Dict(
++                keys=[ast.Constant("features"), ast.Constant("context")],
++                values=[
++                    ast.Dict(keys=[ast.Constant(name) for name in FEATURES],
++                             values=[ast.Call(func=ast.Attribute(ast.Name("record", ast.Load()),
++                                                                "get", ast.Load()),
++                                              args=[ast.Constant(name), ast.Constant("")],
++                                              keywords=[]) for name in FEATURES]),
++                    ast.Dict(keys=[ast.Constant(name) for name in CONTEXT],
++                             values=[ast.Call(func=ast.Attribute(ast.Name("record", ast.Load()),
++                                                                "get", ast.Load()),
++                                              args=[ast.Constant(name), ast.Constant("")],
++                                              keywords=[]) for name in CONTEXT]),
++                ]))], decorator_list=[]),
++              ast.ClassDef(name="Harness", bases=[], keywords=[],
++                           body=[method], decorator_list=[])], type_ignores=[]))
++    namespace = {"FLOW_HEADER": FLOW_HEADER, "CSV_FLUSH_EVERY": 50}
++    exec(compile(module, str(SOURCE), "exec"), namespace)
++    return namespace["Harness"]
++
++
++class CaptureHandler(BaseHTTPRequestHandler):
++    received = []
++
++    def do_POST(self):
++        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
++        self.__class__.received.append((self.path, self.headers, json.loads(body)))
++        self.send_response(202)
++        self.send_header("Content-Type", "application/json")
++        self.end_headers()
++        self.wfile.write(b'{"received":true}')
++
++    def log_message(self, fmt, *args):
++        pass
++
++
++class AIFlowPosterTest(unittest.TestCase):
++    def test_payload_has_22_features_and_trace_context(self):
++        _, build_payload = load_subject()
++        record = {name: "sample" for name in FLOW_HEADER}
++        payload = build_payload(record)
++        self.assertEqual(set(payload), {"features", "context"})
++        self.assertEqual(list(payload["features"]), FEATURES)
++        self.assertEqual(len(payload["features"]), 22)
++        self.assertEqual(set(payload["context"]), set(CONTEXT))
++        self.assertEqual(payload["context"]["src_mac"], "sample")
++
++    def test_flow_writer_posts_packetin_windows_only_after_csv_write(self):
++        Harness = load_flow_writer()
++        subject = Harness()
++        run = {"run_id": "run-1", "state": "active", "flow_observation_sequence": 0}
++        subject.dataset_run = run
++        subject.dataset_error = None
++        subject.dataset_closed = False
++        subject._active_run_matches = lambda current: True
++        subject.dataset_lock = NoopLock()
++        subject.csv_lock = NoopLock()
++        subject.flow_writer = CapturingWriter()
++        subject.flow_file = None
++        subject.flow_rows_since_flush = 0
++        subject.ai_flow_poster = CapturingPoster()
++        row = [0] * (len(FLOW_HEADER) - 2)
++        row[0:6] = [123.5, 4, "10.10.10.5", "10.10.20.2", 51514, 5000]
++        row[25] = "packetin_window"
++        row[26:28] = ["aa:bb:cc:dd:ee:01", "02:10:00:00:00:01"]
++        self.assertTrue(subject._write_flow_feature_locked(row, run))
++        self.assertEqual(len(subject.flow_writer.rows), 1)
++        self.assertEqual(len(subject.ai_flow_poster.payloads), 1)
++        self.assertEqual(subject.ai_flow_poster.payloads[0]["context"]["observation_id"],
++                         "run-1_flow_00000001")
++        row[25] = "switch_flow_stats"
++        self.assertTrue(subject._write_flow_feature_locked(row, run))
++        self.assertEqual(len(subject.flow_writer.rows), 2)
++        self.assertEqual(len(subject.ai_flow_poster.payloads), 1)
++
++    def test_async_post_sends_json_and_bearer_token(self):
++        Poster, build_payload = load_subject()
++        CaptureHandler.received = []
++        server = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        try:
++            endpoint = "http://127.0.0.1:%d/predict" % server.server_address[1]
++            poster = Poster(logging.getLogger("poster-test"), endpoint=endpoint,
++                            token="test-token", timeout=1.5)
++            record = {name: "sample" for name in FLOW_HEADER}
++            record.update({"run_id": "run-1", "observation_id": "obs-1",
++                           "src_ip": "10.10.10.5", "dst_ip": "10.10.20.2",
++                           "src_mac": "aa:bb:cc:dd:ee:01",
++                           "dst_mac": "02:20:00:00:00:01"})
++            payload = build_payload(record)
++            self.assertTrue(poster.enqueue(payload))
++            poster.pending.join()
++            self.assertEqual(len(CaptureHandler.received), 1)
++            path, headers, received = CaptureHandler.received[0]
++            self.assertEqual(path, "/predict")
++            self.assertEqual(headers.get("Content-Type"), "application/json")
++            self.assertEqual(headers.get("Authorization"), "Bearer test-token")
++            self.assertEqual(received, payload)
++            self.assertEqual(received["context"]["src_mac"], "aa:bb:cc:dd:ee:01")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join(timeout=2)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/mininet/traffic_monitor_merged.py b/mininet/traffic_monitor_merged.py
+index 9726d8f..4176696 100644
+--- a/mininet/traffic_monitor_merged.py
++++ b/mininet/traffic_monitor_merged.py
+@@ -85,2 +85,3 @@ import os
+ from pathlib import Path
++import queue
+ import re
+@@ -181,2 +182,76 @@ FLOW_HEADER = [
+ 
++# Optional outbound AI classification delivery. Disabled unless the endpoint is configured.
++AI_API_URL = os.environ.get("SECUREIOT_AI_API_URL", "").strip()
++AI_API_TOKEN = os.environ.get("SECUREIOT_AI_API_TOKEN", "").strip()
++try:
++    AI_POST_TIMEOUT = max(0.2, min(float(os.environ.get("SECUREIOT_AI_POST_TIMEOUT", "2")), 10.0))
++except (TypeError, ValueError):
++    AI_POST_TIMEOUT = 2.0
++try:
++    AI_QUEUE_SIZE = max(1, int(os.environ.get("SECUREIOT_AI_QUEUE_SIZE", "1000")))
++except (TypeError, ValueError):
++    AI_QUEUE_SIZE = 1000
++AI_FEATURE_FIELDS = FLOW_HEADER[6:28]
++AI_CONTEXT_FIELDS = ("run_id", "observation_id", "timestamp", "switch_dpid",
++                     "src_ip", "dst_ip", "src_mac", "dst_mac")
++
++def build_ai_flow_payload(record):
++    """Split one FLOW_HEADER-shaped record into model features and trace context."""
++    features = {name: record.get(name, "") for name in AI_FEATURE_FIELDS}
++    context = {name: record.get(name, "") for name in AI_CONTEXT_FIELDS}
++    return {"features": features, "context": context}
++
++class AIFlowPoster:
++    """Bounded, asynchronous JSON POST client; network failures never block Ryu."""
++    def __init__(self, logger, endpoint=AI_API_URL, token=AI_API_TOKEN,
++                 timeout=AI_POST_TIMEOUT, queue_size=AI_QUEUE_SIZE):
++        self.logger = logger
++        self.endpoint = endpoint
++        self.token = token
++        self.timeout = timeout
++        self.pending = queue.Queue(maxsize=queue_size)
++        if self.endpoint:
++            self.worker = threading.Thread(target=self._run, name="ai-flow-poster", daemon=True)
++            self.worker.start()
++            self.logger.info("AI flow POST enabled; endpoint configured (URL hidden)")
++        else:
++            self.worker = None
++            self.logger.info("AI flow POST disabled; SECUREIOT_AI_API_URL is not set")
++
++    def enqueue(self, payload):
++        if not self.endpoint:
++            return False
++        try:
++            self.pending.put_nowait(payload)
++            return True
++        except queue.Full:
++            self.logger.warning("AI flow POST queue is full; dropping observation")
++            return False
++
++    def _run(self):
++        while True:
++            payload = self.pending.get()
++            try:
++                body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
++                headers = {"Accept": "application/json", "Content-Type": "application/json",
++                           "User-Agent": "SecureIoT-Ryu/1.0"}
++                if self.token:
++                    headers["Authorization"] = "Bearer " + self.token
++                request = urllib.request.Request(self.endpoint, data=body,
++                                                 headers=headers, method="POST")
++                with urllib.request.urlopen(request, timeout=self.timeout) as response:
++                    status = int(getattr(response, "status", 200))
++                    response.read()
++                if 200 <= status < 300:
++                    self.logger.info("AI flow POST accepted observation_id=%s HTTP %d",
++                                     payload.get("context", {}).get("observation_id", ""), status)
++                else:
++                    self.logger.warning("AI flow POST returned HTTP %d", status)
++            except (OSError, ValueError, urllib.error.URLError) as exc:
++                self.logger.warning("AI flow POST failed: %s", exc)
++            except Exception:
++                self.logger.exception("Unexpected AI flow POST worker error")
++            finally:
++                self.pending.task_done()
++
+ FLOW_POLL_INTERVAL = 2.0
+@@ -633,2 +708,3 @@ class TrafficMonitorMerged(
+         self.flow_request_sequence = 0
++        self.ai_flow_poster = AIFlowPoster(self.logger)
+         # Retain connections/used xids for this controller lifetime. An xid
+@@ -2477,2 +2553,6 @@ class TrafficMonitorMerged(
+                 self.flow_rows_since_flush = 0
++        # Send only PacketIn-window observations; all flow rows remain in CSV.
++        if row[25] == "packetin_window":
++            record = dict(zip(FLOW_HEADER, [run["run_id"], observation_id] + list(row)))
++            self.ai_flow_poster.enqueue(build_ai_flow_payload(record))
+         return True

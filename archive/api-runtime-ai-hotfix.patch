@@ -1,0 +1,47 @@
+diff --git a/mininet/test_ai_flow_poster.py b/mininet/test_ai_flow_poster.py
+index dfba3ee..06c7a20 100644
+--- a/mininet/test_ai_flow_poster.py
++++ b/mininet/test_ai_flow_poster.py
+@@ -12,2 +12,4 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
++from urllib.error import URLError
++from urllib.request import Request, urlopen
+ 
+@@ -48,2 +50,5 @@ def load_subject():
+         "urllib": urllib,
++        "URLError": URLError,
++        "Request": Request,
++        "urlopen": urlopen,
+     }
+diff --git a/mininet/traffic_monitor_merged.py b/mininet/traffic_monitor_merged.py
+index b1b0ebd..039f87b 100644
+--- a/mininet/traffic_monitor_merged.py
++++ b/mininet/traffic_monitor_merged.py
+@@ -91,2 +91,4 @@ import time
+ 
++from urllib.error import URLError
++from urllib.request import Request, urlopen
+ 
+@@ -239,6 +241,9 @@ class AIFlowPoster:
+                     headers["Authorization"] = "Bearer " + self.token
+-                request = urllib.request.Request(self.endpoint, data=body,
+-                                                 headers=headers, method="POST")
+-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+-                    status = int(getattr(response, "status", 200))
++                request = Request(self.endpoint, data=body,
++                                  headers=headers, method="POST")
++                with urlopen(request, timeout=self.timeout) as response:
++                    status = getattr(response, "status", None)
++                    if status is None:
++                        status = response.getcode()
++                    status = int(status if status is not None else 200)
+                     response.read()
+@@ -249,3 +254,3 @@ class AIFlowPoster:
+                     self.logger.warning("AI flow POST returned HTTP %d", status)
+-            except (OSError, ValueError, urllib.error.URLError) as exc:
++            except (OSError, ValueError, URLError) as exc:
+                 self.logger.warning("AI flow POST failed: %s", exc)
+@@ -2558,3 +2563,2 @@ class TrafficMonitorMerged(
+         return True
+-
+     # =========================================================

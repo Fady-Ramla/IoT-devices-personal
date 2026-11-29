@@ -1,0 +1,552 @@
+diff --git a/docs/07-core-switch-one-trunk.md b/docs/07-core-switch-one-trunk.md
+new file mode 100644
+index 0000000..b339c73
+--- /dev/null
++++ b/docs/07-core-switch-one-trunk.md
+@@ -0,0 +1,33 @@
++# Core L2 and single-trunk gateway topology
++
++## Proposed switch inventory
++
++The design contains six OpenFlow switches: access switches `s1`, `s2`, `s4`, `s5`, `s6`, plus Core `s3`. The old IoT-access role of `s3` is removed, and the name `s3` is reused for the Core; it has no hosts. The current server-bearing switches are retained: `s1` (primary DNS and API), `s2` (HTTPS, SSH and load balancer), and `s5` (backup DNS/services and employees). Hosts `h5` through `h10` move to `s4`, alongside `h11` through `h16`.
++
++The Linux node `gw` remains the Layer-3 gateway/firewall. Core `s3` is Layer 2 only. One physical Mininet link connects `gw-eth0` to `s3` as an 802.1Q trunk carrying VLANs 10, 20, 30, 40 and 50. The gateway creates Linux VLAN subinterfaces `gw-eth0.10` through `gw-eth0.50` and retains the current `.1/24` gateway address in each VLAN.
++
++## Switch links
++
++The design keeps seven existing mesh links among the retained access switches:
++
++- `s1-s2`, `s1-s5`, `s2-s4`, `s2-s5`, `s4-s5`, `s4-s6`, `s5-s6`
++
++It adds five trunks from Core `s3` to `s1`, `s2`, `s4`, `s5` and `s6`, for twelve inter-switch links total. The single `gw-s3` trunk is a separate host-to-switch link and is not included in the inter-switch-link count.
++
++Every switch has at least three incident links in the switch graph. The static test verifies that removing any one inter-switch link leaves all six switches connected. This does not protect against failure of Core `s3` itself: the Gateway has one physical uplink and becomes unreachable if the Core fails.
++
++## Ryu and VLAN-map requirements
++
++Ryu expects six switches named exactly `s1`, `s2`, `s3`, `s4`, `s5`, `s6`, and twelve inter-switch links. The VLAN port map contains 38 host access ports, 24 inter-switch trunk endpoints and one gateway trunk endpoint. The gateway trunk role must be preserved in the map so Ryu accepts tagged frames from the Linux VLAN subinterfaces and applies the same VLAN allowlist.
++
++CLFF is used to keep broadcast forwarding loop-free over the physical mesh. It does not remove the redundant physical links. Ryu's topology discovery, VLAN-map validation, flow forwarding and reroute behavior must be exercised in the target Mininet/Ryu VM before treating this proposal as operational.
++
++## Validation
++
++Run the repository-level static checks with:
++
++```bash
++python3 mininet/test_core_switch_trunk.py
++```
++
++The test does not start Mininet or Ryu and does not change a real network namespace. Full validation still needs a target-VM test: start Ryu, start Mininet, confirm six switch connections and a ready VLAN map, test allowed/denied inter-VLAN paths, then disable one mesh link and confirm recovery. Do not test by removing Core `s3`; it currently is a single point for Gateway reachability.
+diff --git a/mininet/Real_network_topology.py b/mininet/Real_network_topology.py
+index 24024da..a3eee1a 100644
+--- a/mininet/Real_network_topology.py
++++ b/mininet/Real_network_topology.py
+@@ -4,8 +4,8 @@
+ This file is the Mininet implementation of
+ SECUREIOT_TARGET_DESIGN_38HOSTS_FINAL.md.
+ 
+-Run Ryu first with EXPECTED_SWITCHES=6 and EXPECTED_PHYSICAL_LINKS=11.
+-The topology creates a Linux gateway node with five zone interfaces and
++Run Ryu first with EXPECTED_SWITCHES=6 and EXPECTED_PHYSICAL_LINKS=12.
++The topology creates a Linux gateway node with one 802.1Q trunk and
+ installs a conservative inter-zone iptables policy. VLAN access/trunk
+ programming is kept explicit in configure_ovs_zones so it can be audited
+ against the VLAN-aware Ryu forwarding implementation before production tests.
+@@ -36,7 +36,9 @@ from mininet.node import OVSSwitch, RemoteController
+ from mininet.topo import Topo
+ 
+ from configure_gateway import configure_gateway
+-from vlan_config_38host import HOSTS, INTER_SWITCH_LINKS, NETWORKS, host_cidr, gateway_for
++from vlan_config_38host import (
++    HOSTS, INTER_SWITCH_LINKS, NETWORKS, SWITCH_NAMES, host_cidr, gateway_for,
++)
+ 
+ 
+ RYU_IP = os.getenv("RYU_IP", "127.0.0.1")
+@@ -51,7 +53,7 @@ VLAN_PORT_MAP_FILE = os.getenv(
+ class SecureIoT38Topo(Topo):
+     def build(self):
+         switches = {name: self.addSwitch(name, cls=OVSSwitch)
+-                    for name in ("s1", "s2", "s3", "s4", "s5", "s6")}
++                    for name in SWITCH_NAMES}
+         gateway = self.addHost("gw", ip=None)
+ 
+         for host_id, spec in HOSTS.items():
+@@ -62,10 +64,8 @@ class SecureIoT38Topo(Topo):
+             )
+             self.addLink(host, switches[spec["switch"]])
+ 
+-        # Five routed zone interfaces. Interface order is stable because these
+-        # links are created in this order: IoT, services, DNS, management, employees.
+-        for zone_switch in ("s3", "s2", "s2", "s6", "s5"):
+-            self.addLink(gateway, switches[zone_switch])
++        # One tagged trunk carries all five VLANs to Linux VLAN subinterfaces.
++        self.addLink(gateway, switches["s3"])
+ 
+         for left, right in INTER_SWITCH_LINKS:
+             self.addLink(switches[left], switches[right])
+@@ -144,19 +144,10 @@ def _write_vlan_port_map(net):
+     for host_id, spec in HOSTS.items():
+         add_record(net.get(spec["switch"]), net.get(host_id), "access", spec["vlan"])
+ 
+-    gateway_zones = (
+-        ("gw-eth0", "s3", 10),
+-        ("gw-eth1", "s2", 20),
+-        ("gw-eth2", "s2", 30),
+-        ("gw-eth3", "s6", 40),
+-        ("gw-eth4", "s5", 50),
+-    )
+     gateway = net.get("gw")
+-    for gateway_intf, switch_name, vlan_id in gateway_zones:
+-        switch = net.get(switch_name)
+-        add_record(
+-            switch, gateway, "access", vlan_id,
+-            role="gateway", node_intf_name=gateway_intf)
++    add_record(
++        net.get("s3"), gateway, "trunk", role="gateway",
++        node_intf_name="gw-eth0")
+ 
+     for left_name, right_name in INTER_SWITCH_LINKS:
+         left, right = net.get(left_name), net.get(right_name)
+@@ -168,8 +159,8 @@ def _write_vlan_port_map(net):
+         raise RuntimeError("duplicate switch/port in VLAN map")
+     access_count = sum(row["kind"] == "access" for row in records)
+     trunk_count = sum(row["kind"] == "trunk" for row in records)
+-    if (len(HOSTS) != 38 or access_count != 43 or trunk_count != 22
+-            or len(records) != 65 or len(allowed_vlans) != 5):
++    if (len(HOSTS) != 38 or access_count != 38 or trunk_count != 25
++            or len(records) != 63 or len(allowed_vlans) != 5):
+         raise RuntimeError(
+             "unexpected VLAN map size: hosts=%d access=%d trunks=%d vlans=%d"
+             % (len(HOSTS), access_count, trunk_count, len(allowed_vlans))
+@@ -179,7 +170,7 @@ def _write_vlan_port_map(net):
+         "schema_version": 2,
+         "topology_id": uuid.uuid4().hex,
+         "expected_switches": 6,
+-        "expected_inter_switch_links": 11,
++        "expected_inter_switch_links": 12,
+         "host_count": len(HOSTS),
+         "allowed_vlans": allowed_vlans,
+         "networks": {str(key): value for key, value in NETWORKS.items()},
+@@ -219,31 +210,20 @@ def configure_ovs_zones(net):
+         if result.strip():
+             info("[vlan] %s", result)
+ 
+-    # Configure each gateway-facing link as an access port for its zone.
+-    # The gateway uses one untagged Linux interface per VLAN, so these OVS
+-    # ports must add/remove the VLAN tag at the switch boundary.
+-    gateway_zones = (
+-        ("gw-eth0", "s3", 10),  # IoT
+-        ("gw-eth1", "s2", 20),  # Services
+-        ("gw-eth2", "s2", 30),  # DNS
+-        ("gw-eth3", "s6", 40),  # IT management
+-        ("gw-eth4", "s5", 50),  # Employees
+-    )
++    # Configure one Core-to-gateway 802.1Q trunk for all five VLANs.
++    trunk_vlans = ",".join(str(vlan) for vlan in sorted(NETWORKS))
+     gateway = net.get("gw")
+-    for gateway_intf_name, switch_name, vlan in gateway_zones:
+-        switch = net.get(switch_name)
+-        switch_intf = _switch_interface_for_node_interface(
+-            switch, gateway, gateway_intf_name)
+-        result = switch.cmd(
+-            f"ovs-vsctl set Port {switch_intf.name} tag={vlan} trunks=[]"
+-        )
+-        if result.strip():
+-            info("[vlan] %s", result)
++    core = net.get("s3")
++    core_intf = _switch_interface_for_node_interface(core, gateway, "gw-eth0")
++    result = core.cmd(
++        f"ovs-vsctl set Port {core_intf.name} tag=[] trunks={trunk_vlans}"
++    )
++    if result.strip():
++        info("[trunk] gateway %s", result)
+ 
+     # Configure every inter-switch link as an 802.1Q trunk. Without this,
+     # access VLANs remain local to a switch and same-VLAN hosts on different
+     # switches cannot communicate.
+-    trunk_vlans = ",".join(str(vlan) for vlan in sorted(NETWORKS))
+     for left_name, right_name in INTER_SWITCH_LINKS:
+         left = net.get(left_name)
+         right = net.get(right_name)
+@@ -291,7 +271,8 @@ def start_iot_simulators(net):
+ 
+ def print_inventory():
+     info("\n=== SecureIoT 38-host topology ===\n")
+-    info("Switches: s1-s6 | inter-switch links: 11\n")
++    info("Switches: s1,s2,s3,s4,s5,s6 | inter-switch links: 12\n")
++    info("Gateway: one 802.1Q trunk to Core s3 carrying VLANs 10,20,30,40,50\n")
+     info("VLAN 10 IoT:          10.10.10.0/24\n")
+     info("VLAN 20 Services:     10.10.20.0/24\n")
+     info("VLAN 30 DNS:          10.10.30.0/24\n")
+diff --git a/mininet/configure_gateway.py b/mininet/configure_gateway.py
+index 57349df..eba46a0 100644
+--- a/mininet/configure_gateway.py
++++ b/mininet/configure_gateway.py
+@@ -1,41 +1,41 @@
+ #!/usr/bin/env python3
+-"""Configure the separate Linux gateway host used by the 38-host topology.
++"""Configure the Linux gateway over one 802.1Q trunk to Core s3.
+ 
+-Expected Mininet node: ``gw`` with five interfaces:
+-  gw-eth0: IoT       10.10.10.1/24 (VLAN 10)
+-  gw-eth1: Services  10.10.20.1/24 (VLAN 20)
+-  gw-eth2: DNS       10.10.30.1/24 (VLAN 30)
+-  gw-eth3: IT        10.10.40.1/24 (VLAN 40)
+-  gw-eth4: Employees 10.10.50.1/24 (VLAN 50)
+-
+-This is not the alternative OVS-internal-port gateway attached to s1.
++Expected Mininet node: ``gw`` with one parent interface, ``gw-eth0``.
++Five VLAN subinterfaces retain the existing gateway addresses:
++  gw-eth0.10: 10.10.10.1/24 (IoT / VLAN 10)
++  gw-eth0.20: 10.10.20.1/24 (Services / VLAN 20)
++  gw-eth0.30: 10.10.30.1/24 (DNS / VLAN 30)
++  gw-eth0.40: 10.10.40.1/24 (IT / VLAN 40)
++  gw-eth0.50: 10.10.50.1/24 (Employees / VLAN 50)
+ """
+ 
+ import re
+ 
+ 
+-GATEWAY_INTERFACES = {
+-    "gw-eth0": "10.10.10.1/24",
+-    "gw-eth1": "10.10.20.1/24",
+-    "gw-eth2": "10.10.30.1/24",
+-    "gw-eth3": "10.10.40.1/24",
+-    "gw-eth4": "10.10.50.1/24",
++GATEWAY_PARENT_INTERFACE = "gw-eth0"
++GATEWAY_VLAN_INTERFACES = {
++    10: ("gw-eth0.10", "10.10.10.1/24"),
++    20: ("gw-eth0.20", "10.10.20.1/24"),
++    30: ("gw-eth0.30", "10.10.30.1/24"),
++    40: ("gw-eth0.40", "10.10.40.1/24"),
++    50: ("gw-eth0.50", "10.10.50.1/24"),
+ }
+ 
+ FORWARD_RULES = (
+     # Permit return traffic for connections admitted below.
+     "iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+     # IoT to approved application services and DNS.
+-    "iptables -A FORWARD -i gw-eth0 -o gw-eth1 -p tcp -m multiport --dports 5000,443 -j ACCEPT",
+-    "iptables -A FORWARD -i gw-eth0 -o gw-eth2 -p udp --dport 53 -j ACCEPT",
+-    "iptables -A FORWARD -i gw-eth0 -o gw-eth2 -p tcp --dport 53 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.10 -o gw-eth0.20 -p tcp -m multiport --dports 5000,443 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.10 -o gw-eth0.30 -p udp --dport 53 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.10 -o gw-eth0.30 -p tcp --dport 53 -j ACCEPT",
+     # Employees to application frontends and DNS.
+-    "iptables -A FORWARD -i gw-eth4 -o gw-eth1 -p tcp -m multiport --dports 5000,443 -j ACCEPT",
+-    "iptables -A FORWARD -i gw-eth4 -o gw-eth2 -p udp --dport 53 -j ACCEPT",
+-    "iptables -A FORWARD -i gw-eth4 -o gw-eth2 -p tcp --dport 53 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.50 -o gw-eth0.20 -p tcp -m multiport --dports 5000,443 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.50 -o gw-eth0.30 -p udp --dport 53 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.50 -o gw-eth0.30 -p tcp --dport 53 -j ACCEPT",
+     # IT admins to approved service and management ports.
+-    "iptables -A FORWARD -i gw-eth3 -o gw-eth1 -p tcp -m multiport --dports 22,443,5000 -j ACCEPT",
+-    "iptables -A FORWARD -i gw-eth3 -o gw-eth0 -p tcp --dport 5000 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.20 -p tcp -m multiport --dports 22,443,5000 -j ACCEPT",
++    "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.10 -p tcp --dport 5000 -j ACCEPT",
+     # Services-to-IoT and all other unlisted forwarding are denied by policy.
+ )
+ 
+@@ -64,8 +64,17 @@ def _run(gateway, command):
+ 
+ 
+ def configure_gateway(gateway):
+-    """Set up gw-eth0..4 and the 38-host allowlist firewall policy."""
+-    for interface, address in GATEWAY_INTERFACES.items():
++    """Create five VLAN interfaces on gw-eth0 and install the allowlist firewall."""
++    _run(gateway, "ip link set dev %s up" % GATEWAY_PARENT_INTERFACE)
++
++    for vlan_id, (interface, address) in GATEWAY_VLAN_INTERFACES.items():
++        # Delete a stale subinterface first so repeated setup stays deterministic.
++        _run(gateway, "ip link del dev %s 2>/dev/null || true" % interface)
++        _run(
++            gateway,
++            "ip link add link %s name %s type vlan id %d"
++            % (GATEWAY_PARENT_INTERFACE, interface, vlan_id),
++        )
+         _run(gateway, "ip link set dev %s up" % interface)
+         _run(gateway, "ip addr flush dev %s" % interface)
+         _run(gateway, "ip addr replace %s dev %s" % (address, interface))
+@@ -80,4 +89,4 @@ def configure_gateway(gateway):
+     for rule in FORWARD_RULES:
+         _run(gateway, rule)
+ 
+-    print("[gateway] 38-host five-zone gateway configured")
++    print("[gateway] 38-host five-zone gateway configured over one VLAN trunk")
+diff --git a/mininet/test_core_switch_trunk.py b/mininet/test_core_switch_trunk.py
+new file mode 100644
+index 0000000..22563df
+--- /dev/null
++++ b/mininet/test_core_switch_trunk.py
+@@ -0,0 +1,139 @@
++#!/usr/bin/env python3
++"""Static/unit checks for the six-switch Core + gateway-trunk proposal."""
++
++from collections import Counter, defaultdict
++from pathlib import Path
++import sys
++import unittest
++
++
++MININET_DIR = Path(__file__).resolve().parent
++sys.path.insert(0, str(MININET_DIR))
++
++from vlan_config_38host import HOSTS, INTER_SWITCH_LINKS, SWITCH_NAMES, VLAN_IDS  # noqa: E402
++from configure_gateway import (  # noqa: E402
++    FORWARD_RULES,
++    GATEWAY_PARENT_INTERFACE,
++    GATEWAY_VLAN_INTERFACES,
++    configure_gateway,
++)
++
++
++class FakeGateway:
++    """Capture commands without executing anything in a network namespace."""
++
++    def __init__(self):
++        self.commands = []
++
++    def cmd(self, command):
++        self.commands.append(command)
++        return "__SECUREIOT_GATEWAY_RC__0\n"
++
++
++class CoreSwitchTrunkTests(unittest.TestCase):
++    def test_switch_inventory_and_link_diversity(self):
++        self.assertEqual(set(SWITCH_NAMES), {"s1", "s2", "s3", "s4", "s5", "s6"})
++        self.assertEqual(len(SWITCH_NAMES), 6)
++        self.assertNotIn("s7", SWITCH_NAMES)
++        self.assertEqual(len(INTER_SWITCH_LINKS), 12)
++        self.assertTrue(all(a in SWITCH_NAMES and b in SWITCH_NAMES
++                            for a, b in INTER_SWITCH_LINKS))
++        self.assertTrue(all(a != b for a, b in INTER_SWITCH_LINKS))
++        self.assertEqual(len(set(tuple(sorted(link)) for link in INTER_SWITCH_LINKS)), 12)
++
++        degree = Counter(node for link in INTER_SWITCH_LINKS for node in link)
++        for switch in SWITCH_NAMES:
++            self.assertGreaterEqual(degree[switch], 3, "%s has too few paths" % switch)
++
++        core_links = {tuple(sorted(link)) for link in INTER_SWITCH_LINKS
++                      if "s3" in link}
++        self.assertEqual(core_links, {
++            ("s1", "s3"), ("s2", "s3"), ("s3", "s4"),
++            ("s3", "s5"), ("s3", "s6"),
++        })
++
++        mesh_links = {tuple(sorted(link)) for link in INTER_SWITCH_LINKS
++                      if "s3" not in link}
++        self.assertEqual(mesh_links, {
++            ("s1", "s2"), ("s1", "s5"), ("s2", "s4"),
++            ("s2", "s5"), ("s4", "s5"), ("s4", "s6"),
++            ("s5", "s6"),
++        })
++
++        # A single switch-link failure must not partition the switch graph.
++        for failed_edge in INTER_SWITCH_LINKS:
++            adjacency = {switch: set() for switch in SWITCH_NAMES}
++            for left, right in INTER_SWITCH_LINKS:
++                if {left, right} == set(failed_edge):
++                    continue
++                adjacency[left].add(right)
++                adjacency[right].add(left)
++            reached = set()
++            pending = [SWITCH_NAMES[0]]
++            while pending:
++                current = pending.pop()
++                if current in reached:
++                    continue
++                reached.add(current)
++                pending.extend(adjacency[current] - reached)
++            self.assertEqual(reached, set(SWITCH_NAMES),
++                             "network partitions when %s-%s fails" % failed_edge)
++
++    def test_hosts_servers_and_vlan_distribution(self):
++        self.assertEqual(len(HOSTS), 38)
++        self.assertEqual(38 + len(INTER_SWITCH_LINKS) * 2 + 1, 63)
++        self.assertNotIn("s3", {spec["switch"] for spec in HOSTS.values()})
++        counts = Counter(spec["switch"] for spec in HOSTS.values())
++        self.assertEqual(counts, Counter({"s1": 2, "s2": 3, "s4": 12,
++                                          "s5": 11, "s6": 10}))
++        self.assertEqual(HOSTS["h1"]["switch"], "s1")
++        self.assertEqual(HOSTS["h2"]["switch"], "s1")
++        for host_id in ("h3", "h4", "h38"):
++            self.assertEqual(HOSTS[host_id]["switch"], "s2")
++        for host_id in ("h17", "h18", "h19", "h20"):
++            self.assertEqual(HOSTS[host_id]["switch"], "s5")
++        for host_number in range(5, 17):
++            self.assertEqual(HOSTS["h%d" % host_number]["switch"], "s4")
++
++        vlans_by_switch = defaultdict(set)
++        for spec in HOSTS.values():
++            vlans_by_switch[spec["switch"]].add(spec["vlan"])
++        self.assertEqual(vlans_by_switch["s1"], {20, 30})
++        self.assertEqual(vlans_by_switch["s2"], {20})
++        self.assertEqual(vlans_by_switch["s4"], {10})
++        self.assertEqual(vlans_by_switch["s5"], {20, 30, 50})
++        self.assertEqual(vlans_by_switch["s6"], {40, 50})
++        self.assertEqual(set().union(*vlans_by_switch.values()), set(VLAN_IDS))
++        self.assertEqual(set(VLAN_IDS), {10, 20, 30, 40, 50})
++
++    def test_gateway_is_one_parent_trunk_with_five_vlan_subinterfaces(self):
++        self.assertEqual(GATEWAY_PARENT_INTERFACE, "gw-eth0")
++        self.assertEqual(set(GATEWAY_VLAN_INTERFACES), set(VLAN_IDS))
++        self.assertEqual(
++            GATEWAY_VLAN_INTERFACES,
++            {
++                10: ("gw-eth0.10", "10.10.10.1/24"),
++                20: ("gw-eth0.20", "10.10.20.1/24"),
++                30: ("gw-eth0.30", "10.10.30.1/24"),
++                40: ("gw-eth0.40", "10.10.40.1/24"),
++                50: ("gw-eth0.50", "10.10.50.1/24"),
++            },
++        )
++        self.assertTrue(all("gw-eth0." in rule for rule in FORWARD_RULES[1:]))
++        fake = FakeGateway()
++        configure_gateway(fake)
++        for vlan_id, (interface, address) in GATEWAY_VLAN_INTERFACES.items():
++            self.assertTrue(any(
++                "ip link add link gw-eth0 name %s type vlan id %d"
++                % (interface, vlan_id) in command for command in fake.commands
++            ))
++            self.assertTrue(any(
++                "ip addr replace %s dev %s" % (address, interface) in command
++                for command in fake.commands
++            ))
++        self.assertTrue(any("iptables -P FORWARD DROP" in command
++                            for command in fake.commands))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/mininet/vlan_config_38host.py b/mininet/vlan_config_38host.py
+index 6dd6676..b107821 100644
+--- a/mininet/vlan_config_38host.py
++++ b/mininet/vlan_config_38host.py
+@@ -37,21 +37,24 @@ VLAN_GATEWAYS = {
+     VLAN_EMPLOYEES: "10.10.50.1",
+ }
+ 
+-# The exact 11 inter-switch links copied from the current topology output.
++# Proposed 12 switch links: seven retained mesh links plus five Core uplinks.
+ INTER_SWITCH_LINKS = (
+     ("s1", "s2"),
+-    ("s2", "s3"),
+-    ("s3", "s4"),
+-    ("s4", "s5"),
+-    ("s1", "s3"),
++    ("s1", "s5"),
+     ("s2", "s4"),
+-    ("s3", "s5"),
++    ("s2", "s5"),
++    ("s4", "s5"),
+     ("s4", "s6"),
+     ("s5", "s6"),
+-    ("s1", "s5"),
+-    ("s2", "s5"),
++    ("s1", "s3"),
++    ("s2", "s3"),
++    ("s4", "s3"),
++    ("s5", "s3"),
++    ("s6", "s3"),
+ )
+ 
++SWITCH_NAMES = ("s1", "s2", "s3", "s4", "s5", "s6")
++
+ HOSTS = {}
+ 
+ 
+@@ -72,12 +75,11 @@ _add("h2", "s1", VLAN_SERVICES, "10.10.20.2", "web_api_primary")
+ _add("h3", "s2", VLAN_SERVICES, "10.10.20.3", "https_primary")
+ _add("h4", "s2", VLAN_SERVICES, "10.10.20.4", "ssh_primary")
+ 
+-# IoT clients h5-h16; six attach to each of s3 and s4.
++# IoT clients h5-h16 attach to s4; former IoT s3 is now the Core switch.
+ for host_number in range(5, 17):
+-    switch = "s3" if host_number <= 10 else "s4"
+     _add(
+         "h%d" % host_number,
+-        switch,
++        "s4",
+         VLAN_CLIENTS,
+         "10.10.10.%d" % host_number,
+         "iot",
+@@ -121,5 +123,5 @@ def gateway_for(host_id):
+ assert len(HOSTS) == 38, "expected exactly 38 hosts"
+ assert set(HOSTS) == {"h%d" % n for n in range(1, 39)}
+ assert len({spec["ip"] for spec in HOSTS.values()}) == 38, "host IPs must be unique"
+-assert len(INTER_SWITCH_LINKS) == 11, "expected exactly 11 inter-switch links"
++assert len(INTER_SWITCH_LINKS) == 12, "expected exactly 12 inter-switch links"
+ assert {spec["vlan"] for spec in HOSTS.values()} <= set(VLAN_IDS)
+diff --git a/topology_monitor.py b/topology_monitor.py
+index 0847151..2457ef6 100644
+--- a/topology_monitor.py
++++ b/topology_monitor.py
+@@ -73,7 +73,8 @@ LLDP_STALE_TIMEOUT = 9          # 3 x interval (PortStatus is the fast path)
+ LLDP_MAC = "01:80:c2:00:00:0e"
+ 
+ EXPECTED_SWITCHES = int(os.getenv("EXPECTED_SWITCHES", "6"))
+-EXPECTED_PHYSICAL_LINKS = int(os.getenv("EXPECTED_PHYSICAL_LINKS", "11"))
++EXPECTED_PHYSICAL_LINKS = int(os.getenv("EXPECTED_PHYSICAL_LINKS", "12"))
++EXPECTED_SWITCH_NAMES = {"s1", "s2", "s3", "s4", "s5", "s6"}
+ EXPECTED_VLAN_NETWORKS = {
+     10: "10.10.10.0/24",
+     20: "10.10.20.0/24",
+@@ -300,6 +301,8 @@ class TopologyMonitor(app_manager.RyuApp):
+ 
+                     port_map = {}
+                     access_count = trunk_count = endpoint_count = gateway_count = 0
++                    inter_switch_trunk_count = gateway_trunk_count = 0
++                    gateway_trunk_switches = set()
+                     endpoint_vlan_counts = {vlan_id: 0 for vlan_id in ALLOWED_VLANS}
+                     gateway_vlan_counts = {vlan_id: 0 for vlan_id in ALLOWED_VLANS}
+                     switch_names_by_dpid = {}
+@@ -307,7 +310,7 @@ class TopologyMonitor(app_manager.RyuApp):
+                     for row in payload.get("ports", []):
+                         dpid, port_no = int(row["dpid"]), int(row["port_no"])
+                         switch_name = str(row.get("switch", ""))
+-                        if not re.fullmatch(r"s[1-6]", switch_name):
++                        if switch_name not in EXPECTED_SWITCH_NAMES:
+                             raise ValueError("invalid switch identity in VLAN map")
+                         if (dpid in switch_names_by_dpid and switch_names_by_dpid[dpid] != switch_name) or (
+                             switch_name in dpids_by_switch_name and dpids_by_switch_name[switch_name] != dpid
+@@ -342,18 +345,32 @@ class TopologyMonitor(app_manager.RyuApp):
+                             allowed = frozenset(int(value) for value in row["allowed_vlans"])
+                             if allowed != ALLOWED_VLANS or row.get("vlan_id") is not None:
+                                 raise ValueError("trunk VLAN set mismatch")
+-                            entry = {"kind": kind, "vlan_id": None, "allowed_vlans": allowed}
++                            role = row.get("role", "endpoint")
++                            if role not in ("endpoint", "gateway"):
++                                raise ValueError("invalid trunk-port role")
++                            entry = {
++                                "kind": kind, "role": role, "vlan_id": None,
++                                "allowed_vlans": allowed,
++                            }
+                             trunk_count += 1
++                            if role == "gateway":
++                                gateway_trunk_count += 1
++                                gateway_trunk_switches.add(switch_name)
++                            else:
++                                inter_switch_trunk_count += 1
+                         port_map[key] = entry
+ 
+                     dpids = {dpid for dpid, _port in port_map}
+-                    if (len(dpids) != EXPECTED_SWITCHES or access_count != 43
+-                            or endpoint_count != 38 or gateway_count != 5
+-                            or trunk_count != EXPECTED_PHYSICAL_LINKS * 2
+-                            or len(port_map) != 65
+-                            or set(switch_names_by_dpid.values()) != {"s1", "s2", "s3", "s4", "s5", "s6"}
++                    if (len(dpids) != EXPECTED_SWITCHES or access_count != 38
++                            or endpoint_count != 38 or gateway_count != 0
++                            or gateway_trunk_count != 1
++                            or gateway_trunk_switches != {"s3"}
++                            or inter_switch_trunk_count != EXPECTED_PHYSICAL_LINKS * 2
++                            or trunk_count != EXPECTED_PHYSICAL_LINKS * 2 + 1
++                            or len(port_map) != 38 + EXPECTED_PHYSICAL_LINKS * 2 + 1
++                            or set(switch_names_by_dpid.values()) != EXPECTED_SWITCH_NAMES
+                             or endpoint_vlan_counts != EXPECTED_ENDPOINTS_BY_VLAN
+-                            or gateway_vlan_counts != {vlan_id: 1 for vlan_id in ALLOWED_VLANS}):
++                            or gateway_vlan_counts != {vlan_id: 0 for vlan_id in ALLOWED_VLANS}):
+                         raise ValueError("port-map inventory count mismatch")
+ 
+                     if self.vlan_map_ready:
