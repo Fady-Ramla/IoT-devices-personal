@@ -15,7 +15,7 @@
 
 ## مصدر البيانات
 
-شغّل Ryu باستخدام `traffic_monitor_merged.py` من جذر المشروع. نسخة `mininet/traffic_monitor_merged.py` حُذفت لتوحيد مصدر التشغيل. يجب أن تكون صفوف Flow الناتجة التي تدخل الـdataset النهائية موسومة:
+شغّل Ryu باستخدام `traffic_monitor_merged.py`. يجب أن تكون صفوف Flow الناتجة التي تدخل الـdataset النهائية موسومة:
 
 ```text
 source=packetin_window

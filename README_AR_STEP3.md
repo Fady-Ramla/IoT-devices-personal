@@ -1,6 +1,6 @@
 # Step 3 فقط: active_run.json
 
-تتضمن هذه الحزمة `mininet/attack_manager.py` و`traffic_monitor_merged.py` في جذر المشروع بعد تنفيذ Step 3.
+تتضمن هذه الحزمة ملفي `mininet/attack_manager.py` و`traffic_monitor_merged.py` بعد تنفيذ Step 3 على مصدر التشغيل الحالي.
 
 - يظل `attack_manager.get_run_id()` منشئ الـUUID الوحيد.
 - بعد إدخال التشغيل في manifest بحالة planned، يكتب attack_manager `New_Datasets/active_run.json` كتابة ذرية بنفس `run_id` و`generation` وبحالة `active` قبل استدعاء Ryu.
@@ -20,7 +20,7 @@ cd ~/IoT-devices
 tar -xzf ~/Downloads/person2_step3_active_run.tar.gz -C ~/IoT-devices
 ```
 
-الأرشيف يحتوي على `mininet/attack_manager.py` و`traffic_monitor_merged.py` في جذر المشروع، فيستبدل هذين الملفين فقط. تحقق من syntax بدون الكتابة إلى `__pycache__`:
+الأرشيف يحتوي فقط على `mininet/attack_manager.py` و`traffic_monitor_merged.py`، فيستبدل هذين الملفين فقط. تحقق من syntax بدون الكتابة إلى `__pycache__`:
 
 ```bash
 cd ~/IoT-devices

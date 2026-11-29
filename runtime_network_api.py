@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
@@ -71,6 +72,7 @@ SERVICE_ACTIVITY_PORTS = frozenset({53, 80, 443, 5000, 8080, 8081, 22, 2222})
 SSH_AUDIT_LOG_DIR = os.getenv("SECUREIOT_SSHD_LOG_DIR", "/run/secureiot/ssh")
 SSH_AUDIT_EVENT_MAX_AGE = 24 * 60 * 60
 SSH_AUDIT_LOG_MAX_BYTES = 256 * 1024
+GATEWAY_PID_FILE = os.getenv("SECUREIOT_GATEWAY_PID_FILE", "/var/run/secureiot-gateway.pid")
 # ICMP activity counters are sampled every five seconds. Keep activity visible
 # across one sample interval and short scheduling jitter; expire after eight
 # quiet seconds, not at exact OpenFlow rule deletion time.
@@ -345,6 +347,50 @@ def api_auth_required(handler):
 def compact(record):
     """Drop unset optional fields instead of serializing null/unknown noise."""
     return {key: value for key, value in record.items() if value is not None and value != "unknown"}
+
+
+def _gateway_drop_counters():
+    """Read real FORWARD drops from the Mininet gateway namespace."""
+    try:
+        with open(GATEWAY_PID_FILE, "r", encoding="utf-8") as handle:
+            pid = int(handle.read().strip())
+        if pid <= 0:
+            raise ValueError("invalid gateway pid")
+        result = subprocess.run(
+            ["nsenter", "-t", str(pid), "-n", "iptables", "-nvxL", "FORWARD", "--line-numbers"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            timeout=1.5, check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("gateway iptables unavailable")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return {"status": "unavailable", "packets": 0, "bytes": 0,
+                "policy_drop_packets": 0, "policy_drop_bytes": 0,
+                "rule_drop_packets": 0, "rule_drop_bytes": 0}
+
+    policy_packets = policy_bytes = 0
+    rule_packets = rule_bytes = 0
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if line.startswith("Chain FORWARD"):
+            match = re.search(r"policy DROP\s+(\d+) packets, (\d+) bytes", line)
+            if match:
+                policy_packets, policy_bytes = map(int, match.groups())
+            continue
+        if len(fields) < 4 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        if fields[3].upper() == "DROP":
+            rule_packets += int(fields[1])
+            rule_bytes += int(fields[2])
+    return {
+        "status": "ready",
+        "packets": policy_packets + rule_packets,
+        "bytes": policy_bytes + rule_bytes,
+        "policy_drop_packets": policy_packets,
+        "policy_drop_bytes": policy_bytes,
+        "rule_drop_packets": rule_packets,
+        "rule_drop_bytes": rule_bytes,
+    }
 
 
 def _call(obj, names, default=None):
@@ -660,6 +706,82 @@ class RuntimeNetworkController(ControllerBase):
             events.append(event)
         events.sort(key=lambda item: float(item.get("timestamp", 0) or 0))
         return events
+
+    @staticmethod
+    def _firewall_event_reason(event):
+        """Return a stable, scenario-specific reason for a firewall event."""
+        reason = str(event.get("reason") or "").strip()
+        if reason:
+            return reason
+        event_type = str(event.get("event_type") or "").lower()
+        action = str(event.get("action") or "").upper()
+        destination_port = event.get("destination_port")
+        try:
+            destination_port = int(destination_port)
+        except (TypeError, ValueError):
+            destination_port = None
+        if event_type == "ssh_access_denied":
+            if destination_port == 2222 or event.get("destination_ip") == "10.10.20.100":
+                return "SSH frontend access is restricted to management hosts h36 and h37"
+            return "Backend SSH access is restricted to the SSH load balancer"
+        if action == "BLOCK_DEVICE" or event.get("blocked") is True:
+            return "Source host was quarantined by the firewall block action"
+        if action == "UNBLOCK_DEVICE":
+            return "Source host firewall block was removed"
+        return "Firewall policy denied the flow"
+
+    @classmethod
+    def _dedupe_firewall_events(cls, events):
+        """Merge mirrored provider/action records while preserving real attempts."""
+        unique = []
+        seen = set()
+        for raw_event in events:
+            if not isinstance(raw_event, dict):
+                continue
+            event = dict(raw_event)
+            event["reason"] = cls._firewall_event_reason(event)
+            action = str(event.get("action") or "").upper()
+            if event.get("event_id"):
+                key = ("event_id", event["event_id"])
+            elif action in {"BLOCK_DEVICE", "UNBLOCK_DEVICE"} and event.get("request_id"):
+                key = ("request", action, event.get("request_id"))
+            else:
+                key = (
+                    "flow", event.get("event_type"), action,
+                    event.get("source_ip"), event.get("destination_ip"),
+                    event.get("destination_port"), event.get("mac"),
+                    round(float(event.get("timestamp", 0) or 0), 3),
+                )
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(event)
+        unique.sort(key=lambda item: float(item.get("timestamp", 0) or 0))
+        return unique
+
+    def _firewall_events(self):
+        """Collect all existing firewall sources used by the dashboard."""
+        topology = self._topology()
+        provider_events = _call(topology, ["get_firewall_events"], []) if topology else []
+        events = list(provider_events) if isinstance(provider_events, list) else []
+        events.extend(event for event in self.network_event_store
+                      if isinstance(event, dict) and any(
+                          key in event for key in ("action", "blocked", "rule_id")))
+        events.extend(self._firewall_action_events())
+        return self._dedupe_firewall_events(events)
+
+    @staticmethod
+    def _is_blocked_flow(event):
+        action = str(event.get("action") or "").upper()
+        return bool(
+            event.get("blocked") is True
+            or action in {"BLOCK_DEVICE", "BLOCK", "DROP"}
+            or str(event.get("event_type") or "").lower() == "ssh_access_denied"
+        )
+
+    @staticmethod
+    def _active_hosts_count(total_hosts, blocked_device_count):
+        return max(0, int(total_hosts or 0) - int(blocked_device_count or 0))
 
     @staticmethod
     def _service(*names):
@@ -1072,7 +1194,32 @@ class RuntimeNetworkController(ControllerBase):
     @route("stats_port", "/stats/port/{dpid}", methods=["GET"])
     def stats_port(self, req, dpid, **kwargs):
         value = self.stats.get("port", int(dpid))
-        return json_response(value if value else {"status": "pending", "dpid": int(dpid), "ports": []}, status=200 if value else 202)
+        if not value:
+            return json_response({"status": "pending", "dpid": int(dpid), "ports": []}, status=202)
+        ports = value.get("ports", [])
+        switch_packets = sum(
+            int(port.get("rx_dropped", 0)) + int(port.get("tx_dropped", 0))
+            for port in ports if isinstance(port, dict)
+        )
+        gateway = _gateway_drop_counters()
+        value = dict(value)
+        value["dropped_packets"] = {
+            "switch": {"packets": switch_packets},
+            "gateway": {
+                "packets": gateway["packets"],
+                "bytes": gateway["bytes"],
+                "policy_drop_packets": gateway["policy_drop_packets"],
+                "policy_drop_bytes": gateway["policy_drop_bytes"],
+                "rule_drop_packets": gateway["rule_drop_packets"],
+                "rule_drop_bytes": gateway["rule_drop_bytes"],
+                "status": gateway["status"],
+            },
+            "total": {
+                "packets": switch_packets + gateway["packets"],
+                "bytes": gateway["bytes"],
+            },
+        }
+        return json_response(value)
 
     @api_auth_required
     @route("vlan_list", "/network/vlans", methods=["GET"])
@@ -1101,7 +1248,6 @@ class RuntimeNetworkController(ControllerBase):
                               "frontends": [53] + list(LOAD_BALANCER_CONFIG.get("frontends", ())),
                               "requests_total": aggregate["requests_total"],
                               "requests_active": aggregate["requests_active"],
-                              "inflight": aggregate["inflight"],
                               "last_backend": aggregate["last_backend"],
                               "backend_requests": aggregate["backend_requests"],
                               "healthy_backends": aggregate["healthy_backends"],
@@ -1110,6 +1256,7 @@ class RuntimeNetworkController(ControllerBase):
                               "active_failures": aggregate["active_failures"],
                               "recovery_events": aggregate["recovery_events"],
                               "total_failover_requests": aggregate["total_failover_requests"],
+                              "ssh_frontend": aggregate["ssh_frontend"],
                               "services": aggregate["services"]})
 
     @api_auth_required
@@ -1128,13 +1275,13 @@ class RuntimeNetworkController(ControllerBase):
                               "failed_backends": aggregate["failed_backends"],
                               "total_backends": aggregate["total_backends"],
                               "requests_active": aggregate["requests_active"],
-                              "inflight": aggregate["inflight"],
                               "failure_events_total": aggregate["failure_events_total"],
                               "active_failures": aggregate["active_failures"],
                               "recovery_events": aggregate["recovery_events"],
                               "total_failover_requests": aggregate["total_failover_requests"],
                               "last_check": aggregate["last_check"],
                               "updated_at": aggregate["updated_at"],
+                              "ssh_frontend": aggregate["ssh_frontend"],
                               "services": aggregate["services"],
                               "source": "aggregated-load-balancer-stats"})
 
@@ -1247,7 +1394,6 @@ class RuntimeNetworkController(ControllerBase):
                 "failed_backends": service_failed,
                 "requests_total": session_value("requests_total"),
                 "requests_active": stats.get("requests_active", 0),
-                "inflight": stats.get("requests_active", 0),
                 "backend_failovers": session_value("backend_failovers"),
                 "failure_events_total": session_value("failure_events_total"),
                 "active_failures": stats.get("active_failures", 0),
@@ -1256,7 +1402,6 @@ class RuntimeNetworkController(ControllerBase):
                 "last_health_check": stats.get("last_health_check"),
             }
         totals["total_failover_requests"] = totals["backend_failovers"]
-        totals["inflight"] = totals["requests_active"]
         totals["total_backends"] = len(set(backends))
         totals["healthy_backends"] = sorted(set(healthy))
         totals["failed_backends"] = sorted(set(failed))
@@ -1270,29 +1415,59 @@ class RuntimeNetworkController(ControllerBase):
         totals["status"] = ("unavailable" if not snapshots else
                              ("degraded" if totals["active_failures"] else "running"))
         totals["services"] = services
+        ssh_stats = snapshots.get("ssh", {})
+        ssh_frontend = dict(services.get("ssh", {}))
+        ssh_pair = SERVICE_PAIRS.get("ssh", {})
+        ssh_frontend.update({
+            "status": ssh_frontend.get("status", "unavailable"),
+            "listen_host": LOAD_BALANCER_IP,
+            "listen_port": int(ssh_stats.get("listen_port", 2222) or 2222),
+            "strategy": ssh_stats.get("strategy", "primary-backup"),
+            "primary": ssh_pair.get("primary"),
+            "standby": ssh_pair.get("backup"),
+            "backends": list(ssh_stats.get("backends", [])),
+        })
+        totals["ssh_frontend"] = ssh_frontend
         return totals
 
     @api_auth_required
     @route("firewall_status", "/firewall/status", methods=["GET"])
     def firewall_status(self, req, **kwargs):
         topology, topology_status = self._topology_status()
-        action_events = self._firewall_action_events()
-        blocked = 0
-        for name in ("blocked_flows", "blocked_devices", "blocked_macs"):
-            value = getattr(topology, name, None) if topology is not None else None
-            if isinstance(value, dict):
-                blocked = max(blocked, len(value))
-            elif isinstance(value, (list, set, tuple)):
-                blocked = max(blocked, len(value))
-            elif isinstance(value, int):
-                blocked = max(blocked, value)
-        blocked = max(blocked, sum(1 for event in action_events if event.get("blocked")))
+        events = self._firewall_events()
+        blocked_devices = getattr(topology, "blocked_devices", {}) if topology is not None else {}
+        blocked_device_count = len(blocked_devices) if isinstance(blocked_devices, dict) else 0
+        configured_hosts = len(HOSTS)
+        # Keep the existing response field as the dashboard's active inventory
+        # count. Runtime discovery may learn fewer hosts than the configured
+        # 38-host topology, so it must not determine this value.
+        topology_status = dict(topology_status) if isinstance(topology_status, dict) else {}
+        topology_status["host_count"] = self._active_hosts_count(
+            configured_hosts, blocked_device_count
+        )
+        blocked_events = [event for event in events if self._is_blocked_flow(event)]
+        blocked = len(blocked_events)
+        # A provider may expose the active blocked-device state without also
+        # retaining the corresponding action event. Count that block once, but
+        # do not duplicate a BLOCK_DEVICE event already represented by its MAC.
+        represented_macs = {
+            str(event.get("mac")).lower()
+            for event in blocked_events
+            if str(event.get("action") or "").upper() in {"BLOCK_DEVICE", "BLOCK"}
+            and event.get("mac")
+        }
+        if isinstance(blocked_devices, dict):
+            blocked += sum(
+                1 for mac in blocked_devices
+                if str(mac).lower() not in represented_macs
+            )
         return json_response({"status": "active" if topology is not None else "unavailable",
                               "default_policy": "DROP", "protected_vlans": sorted(VLAN_NETWORKS),
-                              "blocked_flows": blocked, "controller_connected": topology is not None,
+                              "blocked_flows": blocked,
+                              "controller_connected": topology is not None,
                               "topology_status": topology_status, "last_update": now_utc(),
                               "source": "topology-monitor-and-traffic-monitor",
-                              "event_count": len(action_events)})
+                              "event_count": len(events)})
 
     @api_auth_required
     @route("firewall_rules", "/firewall/rules", methods=["GET"])
@@ -1322,13 +1497,7 @@ class RuntimeNetworkController(ControllerBase):
     @api_auth_required
     @route("firewall_events", "/firewall/events", methods=["GET"])
     def firewall_events(self, req, **kwargs):
-        topology = self._topology()
-        provider_events = _call(topology, ["get_firewall_events"], []) if topology else []
-        events = list(provider_events) if isinstance(provider_events, list) else []
-        events.extend(event for event in self.network_event_store
-                      if isinstance(event, dict) and any(key in event for key in ("action", "blocked", "rule_id")))
-        events.extend(self._firewall_action_events())
-        events.sort(key=lambda item: float(item.get("timestamp", 0) or 0))
+        events = self._firewall_events()
         return json_response(events[-200:])
 
     @api_auth_required
