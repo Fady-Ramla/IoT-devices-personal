@@ -1,0 +1,312 @@
+{
+  "model_family": "HistGradientBoostingClassifier",
+  "feature_count": 22,
+  "model_features": [
+    "protocol",
+    "src_port",
+    "dst_port",
+    "priority",
+    "packet_count",
+    "byte_count",
+    "packet_rate",
+    "byte_rate",
+    "duration_sec",
+    "avg_packet_size",
+    "syn_count",
+    "ack_count",
+    "rst_count",
+    "fin_count",
+    "syn_ack_ratio",
+    "rst_ratio",
+    "unique_dst_ports",
+    "failed_connection_count",
+    "tcp_fraction",
+    "udp_fraction",
+    "icmp_fraction",
+    "source"
+  ],
+  "categorical_encoding": {
+    "protocol": {
+      "tcp": 6,
+      "udp": 17,
+      "icmp": 1,
+      "icmpv6": 58,
+      "igmp": 2,
+      "other": 0,
+      "unknown": 0
+    },
+    "source": {
+      "packetin_window": 1
+    }
+  },
+  "training_weighting": "inverse observations per run; multiply Normal run weights by 1.30",
+  "normal_multiplier": 1.3,
+  "selection_unit": "run",
+  "test_used": false,
+  "train_rows": 71470,
+  "train_runs": 868,
+  "validation_rows": 15114,
+  "validation_runs": 186,
+  "best_by_run_macro_f1": "hgb_regularized",
+  "models": {
+    "hgb_baseline": {
+      "parameters": {
+        "max_iter": 200,
+        "learning_rate": 0.1,
+        "max_leaf_nodes": 31,
+        "min_samples_leaf": 20,
+        "l2_regularization": 1.0
+      },
+      "validation": {
+        "row_level": {
+          "accuracy": 0.7556570067487098,
+          "balanced_accuracy": 0.7379812907878673,
+          "macro_f1": 0.744079374998183,
+          "per_class": {
+            "Malicious_POST": {
+              "precision": 0.8670788253477589,
+              "recall": 0.41098901098901097,
+              "f1": 0.5576540755467196,
+              "support_rows": 2730
+            },
+            "Normal": {
+              "precision": 0.5287733828359275,
+              "recall": 0.9566003616636528,
+              "f1": 0.6810741217583226,
+              "support_rows": 3871
+            },
+            "Port_Scan": {
+              "precision": 0.9652986319652986,
+              "recall": 0.8711231556760012,
+              "f1": 0.9157961380183602,
+              "support_rows": 3321
+            },
+            "SYN_Flood": {
+              "precision": 0.9693717277486911,
+              "recall": 0.7132126348228043,
+              "f1": 0.8217931646693298,
+              "support_rows": 5192
+            }
+          },
+          "confusion_matrix": [
+            [
+              1122,
+              1458,
+              50,
+              100
+            ],
+            [
+              118,
+              3703,
+              42,
+              8
+            ],
+            [
+              27,
+              392,
+              2893,
+              9
+            ],
+            [
+              27,
+              1450,
+              12,
+              3703
+            ]
+          ]
+        },
+        "run_level": {
+          "runs": 186,
+          "aggregation": "mean predicted class probability across observations in each run",
+          "accuracy": 0.9193548387096774,
+          "balanced_accuracy": 0.8859788359788359,
+          "macro_f1": 0.8968491998747768,
+          "attack_vs_normal_recall": 0.8783783783783784,
+          "normal_recall": 0.9642857142857143,
+          "per_class": {
+            "Malicious_POST": {
+              "precision": 0.9090909090909091,
+              "recall": 0.7407407407407407,
+              "f1": 0.8163265306122449,
+              "support_runs": 27
+            },
+            "Normal": {
+              "precision": 0.9230769230769231,
+              "recall": 0.9642857142857143,
+              "f1": 0.9432314410480349,
+              "support_runs": 112
+            },
+            "Port_Scan": {
+              "precision": 0.96,
+              "recall": 0.8888888888888888,
+              "f1": 0.9230769230769231,
+              "support_runs": 27
+            },
+            "SYN_Flood": {
+              "precision": 0.8636363636363636,
+              "recall": 0.95,
+              "f1": 0.9047619047619048,
+              "support_runs": 20
+            }
+          },
+          "confusion_matrix": [
+            [
+              20,
+              7,
+              0,
+              0
+            ],
+            [
+              2,
+              108,
+              1,
+              1
+            ],
+            [
+              0,
+              1,
+              24,
+              2
+            ],
+            [
+              0,
+              1,
+              0,
+              19
+            ]
+          ]
+        }
+      }
+    },
+    "hgb_regularized": {
+      "parameters": {
+        "max_iter": 250,
+        "learning_rate": 0.06,
+        "max_leaf_nodes": 15,
+        "min_samples_leaf": 30,
+        "l2_regularization": 2.0
+      },
+      "validation": {
+        "row_level": {
+          "accuracy": 0.7694852454677782,
+          "balanced_accuracy": 0.7434676497570223,
+          "macro_f1": 0.7471276779849518,
+          "per_class": {
+            "Malicious_POST": {
+              "precision": 0.9093406593406593,
+              "recall": 0.3637362637362637,
+              "f1": 0.5196232339089482,
+              "support_rows": 2730
+            },
+            "Normal": {
+              "precision": 0.5433434299725949,
+              "recall": 0.9731335572203565,
+              "f1": 0.6973343206219919,
+              "support_rows": 3871
+            },
+            "Port_Scan": {
+              "precision": 0.9595222295952223,
+              "recall": 0.8708220415537489,
+              "f1": 0.9130228887134965,
+              "support_rows": 3321
+            },
+            "SYN_Flood": {
+              "precision": 0.9761963190184049,
+              "recall": 0.7661787365177196,
+              "f1": 0.8585302686953706,
+              "support_rows": 5192
+            }
+          },
+          "confusion_matrix": [
+            [
+              993,
+              1606,
+              50,
+              81
+            ],
+            [
+              57,
+              3767,
+              40,
+              7
+            ],
+            [
+              24,
+              396,
+              2892,
+              9
+            ],
+            [
+              18,
+              1164,
+              32,
+              3978
+            ]
+          ]
+        },
+        "run_level": {
+          "runs": 186,
+          "aggregation": "mean predicted class probability across observations in each run",
+          "accuracy": 0.9247311827956989,
+          "balanced_accuracy": 0.8811838624338624,
+          "macro_f1": 0.901673172934111,
+          "attack_vs_normal_recall": 0.8648648648648649,
+          "normal_recall": 0.9821428571428571,
+          "per_class": {
+            "Malicious_POST": {
+              "precision": 0.95,
+              "recall": 0.7037037037037037,
+              "f1": 0.8085106382978723,
+              "support_runs": 27
+            },
+            "Normal": {
+              "precision": 0.9166666666666666,
+              "recall": 0.9821428571428571,
+              "f1": 0.9482758620689655,
+              "support_runs": 112
+            },
+            "Port_Scan": {
+              "precision": 0.96,
+              "recall": 0.8888888888888888,
+              "f1": 0.9230769230769231,
+              "support_runs": 27
+            },
+            "SYN_Flood": {
+              "precision": 0.9047619047619048,
+              "recall": 0.95,
+              "f1": 0.926829268292683,
+              "support_runs": 20
+            }
+          },
+          "confusion_matrix": [
+            [
+              19,
+              8,
+              0,
+              0
+            ],
+            [
+              1,
+              110,
+              1,
+              0
+            ],
+            [
+              0,
+              1,
+              24,
+              2
+            ],
+            [
+              0,
+              1,
+              0,
+              19
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "warning": "Validation compares configurations; test was not read or scored."
+}

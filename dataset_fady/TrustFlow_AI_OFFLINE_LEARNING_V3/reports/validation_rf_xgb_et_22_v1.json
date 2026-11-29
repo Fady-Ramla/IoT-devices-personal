@@ -1,0 +1,570 @@
+{
+  "feature_count": 22,
+  "model_features": [
+    "protocol",
+    "src_port",
+    "dst_port",
+    "priority",
+    "packet_count",
+    "byte_count",
+    "packet_rate",
+    "byte_rate",
+    "duration_sec",
+    "avg_packet_size",
+    "syn_count",
+    "ack_count",
+    "rst_count",
+    "fin_count",
+    "syn_ack_ratio",
+    "rst_ratio",
+    "unique_dst_ports",
+    "failed_connection_count",
+    "tcp_fraction",
+    "udp_fraction",
+    "icmp_fraction",
+    "source"
+  ],
+  "categorical_encoding": {
+    "protocol": {
+      "tcp": 6,
+      "udp": 17,
+      "icmp": 1,
+      "icmpv6": 58,
+      "igmp": 2,
+      "other": 0,
+      "unknown": 0
+    },
+    "source": {
+      "packetin_window": 1
+    }
+  },
+  "training_weighting": "inverse observations per run; multiply Normal-run weights by 1.30; normalize mean weight to 1",
+  "normal_multiplier": 1.3,
+  "selection_unit": "run",
+  "test_used": false,
+  "train_rows": 71470,
+  "train_runs": 868,
+  "validation_rows": 15114,
+  "validation_runs": 186,
+  "best_by_run_macro_f1": "extra_trees",
+  "best_by_run_accuracy": "extra_trees",
+  "models": {
+    "random_forest": {
+      "row_level": {
+        "accuracy": 0.7940320232896652,
+        "balanced_accuracy": 0.7874541845678774,
+        "macro_f1": 0.7913106289520032,
+        "confusion_matrix": [
+          [
+            1924,
+            648,
+            65,
+            93
+          ],
+          [
+            435,
+            3324,
+            90,
+            22
+          ],
+          [
+            242,
+            436,
+            2633,
+            10
+          ],
+          [
+            35,
+            1027,
+            10,
+            4120
+          ]
+        ],
+        "classification_report": {
+          "Malicious_POST": {
+            "precision": 0.7298937784522003,
+            "recall": 0.7047619047619048,
+            "f1-score": 0.7171077152441298,
+            "support": 2730.0
+          },
+          "Normal": {
+            "precision": 0.6115915363385465,
+            "recall": 0.8586928442262981,
+            "f1-score": 0.7143778207607995,
+            "support": 3871.0
+          },
+          "Port_Scan": {
+            "precision": 0.9410293066476054,
+            "recall": 0.7928334838903944,
+            "f1-score": 0.8605981369504822,
+            "support": 3321.0
+          },
+          "SYN_Flood": {
+            "precision": 0.9705535924617197,
+            "recall": 0.7935285053929122,
+            "f1-score": 0.8731588428526015,
+            "support": 5192.0
+          },
+          "accuracy": 0.7940320232896652,
+          "macro avg": {
+            "precision": 0.8132670534750179,
+            "recall": 0.7874541845678774,
+            "f1-score": 0.7913106289520032,
+            "support": 15114.0
+          },
+          "weighted avg": {
+            "precision": 0.8286590863953266,
+            "recall": 0.7940320232896652,
+            "f1-score": 0.8015447751544784,
+            "support": 15114.0
+          }
+        }
+      },
+      "run_level": {
+        "runs": 186,
+        "aggregation": "mean predicted class probability across observations in each run",
+        "accuracy": 0.8655913978494624,
+        "balanced_accuracy": 0.8950066137566137,
+        "macro_f1": 0.8550629566991436,
+        "attack_vs_normal_recall": 0.9594594594594594,
+        "normal_recall": 0.8392857142857143,
+        "per_class": {
+          "Malicious_POST": {
+            "precision": 0.5853658536585366,
+            "recall": 0.8888888888888888,
+            "f1": 0.7058823529411765,
+            "support_runs": 27
+          },
+          "Normal": {
+            "precision": 0.9690721649484536,
+            "recall": 0.8392857142857143,
+            "f1": 0.8995215311004785,
+            "support_runs": 112
+          },
+          "Port_Scan": {
+            "precision": 0.92,
+            "recall": 0.8518518518518519,
+            "f1": 0.8846153846153846,
+            "support_runs": 27
+          },
+          "SYN_Flood": {
+            "precision": 0.8695652173913043,
+            "recall": 1.0,
+            "f1": 0.9302325581395349,
+            "support_runs": 20
+          }
+        },
+        "confusion_matrix": [
+          [
+            24,
+            2,
+            0,
+            1
+          ],
+          [
+            16,
+            94,
+            2,
+            0
+          ],
+          [
+            1,
+            1,
+            23,
+            2
+          ],
+          [
+            0,
+            0,
+            0,
+            20
+          ]
+        ],
+        "classification_report": {
+          "Malicious_POST": {
+            "precision": 0.5853658536585366,
+            "recall": 0.8888888888888888,
+            "f1-score": 0.7058823529411765,
+            "support": 27.0
+          },
+          "Normal": {
+            "precision": 0.9690721649484536,
+            "recall": 0.8392857142857143,
+            "f1-score": 0.8995215311004785,
+            "support": 112.0
+          },
+          "Port_Scan": {
+            "precision": 0.92,
+            "recall": 0.8518518518518519,
+            "f1-score": 0.8846153846153846,
+            "support": 27.0
+          },
+          "SYN_Flood": {
+            "precision": 0.8695652173913043,
+            "recall": 1.0,
+            "f1-score": 0.9302325581395349,
+            "support": 20.0
+          },
+          "accuracy": 0.8655913978494624,
+          "macro avg": {
+            "precision": 0.8360008089995736,
+            "recall": 0.8950066137566137,
+            "f1-score": 0.8550629566991436,
+            "support": 186.0
+          },
+          "weighted avg": {
+            "precision": 0.8955498111335128,
+            "recall": 0.8655913978494624,
+            "f1-score": 0.8725510836562981,
+            "support": 186.0
+          }
+        }
+      }
+    },
+    "xgboost": {
+      "row_level": {
+        "accuracy": 0.7483789863702528,
+        "balanced_accuracy": 0.720973819585793,
+        "macro_f1": 0.7233894868862929,
+        "confusion_matrix": [
+          [
+            835,
+            1870,
+            4,
+            21
+          ],
+          [
+            6,
+            3828,
+            29,
+            8
+          ],
+          [
+            22,
+            448,
+            2845,
+            6
+          ],
+          [
+            19,
+            1355,
+            15,
+            3803
+          ]
+        ],
+        "classification_report": {
+          "Malicious_POST": {
+            "precision": 0.9467120181405896,
+            "recall": 0.3058608058608059,
+            "f1-score": 0.46234772978959027,
+            "support": 2730.0
+          },
+          "Normal": {
+            "precision": 0.5103319557392347,
+            "recall": 0.9888917592353397,
+            "f1-score": 0.6732325008793528,
+            "support": 3871.0
+          },
+          "Port_Scan": {
+            "precision": 0.9834082267542343,
+            "recall": 0.8566696778078892,
+            "f1-score": 0.9156742838751207,
+            "support": 3321.0
+          },
+          "SYN_Flood": {
+            "precision": 0.9908806670140698,
+            "recall": 0.7324730354391371,
+            "f1-score": 0.8423034330011074,
+            "support": 5192.0
+          },
+          "accuracy": 0.7483789863702528,
+          "macro avg": {
+            "precision": 0.8578332169120322,
+            "recall": 0.720973819585793,
+            "f1-score": 0.7233894868862929,
+            "support": 15114.0
+          },
+          "weighted avg": {
+            "precision": 0.858182476801525,
+            "recall": 0.7483789863702528,
+            "f1-score": 0.7464923934180615,
+            "support": 15114.0
+          }
+        }
+      },
+      "run_level": {
+        "runs": 186,
+        "aggregation": "mean predicted class probability across observations in each run",
+        "accuracy": 0.8978494623655914,
+        "balanced_accuracy": 0.8381283068783069,
+        "macro_f1": 0.8535928054995852,
+        "attack_vs_normal_recall": 0.8108108108108109,
+        "normal_recall": 0.9821428571428571,
+        "per_class": {
+          "Malicious_POST": {
+            "precision": 1.0,
+            "recall": 0.48148148148148145,
+            "f1": 0.65,
+            "support_runs": 27
+          },
+          "Normal": {
+            "precision": 0.8870967741935484,
+            "recall": 0.9821428571428571,
+            "f1": 0.9322033898305084,
+            "support_runs": 112
+          },
+          "Port_Scan": {
+            "precision": 0.96,
+            "recall": 0.8888888888888888,
+            "f1": 0.9230769230769231,
+            "support_runs": 27
+          },
+          "SYN_Flood": {
+            "precision": 0.8333333333333334,
+            "recall": 1.0,
+            "f1": 0.9090909090909091,
+            "support_runs": 20
+          }
+        },
+        "confusion_matrix": [
+          [
+            13,
+            13,
+            0,
+            1
+          ],
+          [
+            0,
+            110,
+            1,
+            1
+          ],
+          [
+            0,
+            1,
+            24,
+            2
+          ],
+          [
+            0,
+            0,
+            0,
+            20
+          ]
+        ],
+        "classification_report": {
+          "Malicious_POST": {
+            "precision": 1.0,
+            "recall": 0.48148148148148145,
+            "f1-score": 0.65,
+            "support": 27.0
+          },
+          "Normal": {
+            "precision": 0.8870967741935484,
+            "recall": 0.9821428571428571,
+            "f1-score": 0.9322033898305084,
+            "support": 112.0
+          },
+          "Port_Scan": {
+            "precision": 0.96,
+            "recall": 0.8888888888888888,
+            "f1-score": 0.9230769230769231,
+            "support": 27.0
+          },
+          "SYN_Flood": {
+            "precision": 0.8333333333333334,
+            "recall": 1.0,
+            "f1-score": 0.9090909090909091,
+            "support": 20.0
+          },
+          "accuracy": 0.8978494623655914,
+          "macro avg": {
+            "precision": 0.9201075268817205,
+            "recall": 0.8381283068783069,
+            "f1-score": 0.8535928054995852,
+            "support": 186.0
+          },
+          "weighted avg": {
+            "precision": 0.9082876633136778,
+            "recall": 0.8978494623655914,
+            "f1-score": 0.8874283589565164,
+            "support": 186.0
+          }
+        }
+      }
+    },
+    "extra_trees": {
+      "row_level": {
+        "accuracy": 0.802831811565436,
+        "balanced_accuracy": 0.7957764376726172,
+        "macro_f1": 0.7988740325481526,
+        "confusion_matrix": [
+          [
+            1753,
+            830,
+            52,
+            95
+          ],
+          [
+            316,
+            3470,
+            69,
+            16
+          ],
+          [
+            234,
+            186,
+            2889,
+            12
+          ],
+          [
+            51,
+            1109,
+            10,
+            4022
+          ]
+        ],
+        "classification_report": {
+          "Malicious_POST": {
+            "precision": 0.7446898895497026,
+            "recall": 0.6421245421245422,
+            "f1-score": 0.6896144767899292,
+            "support": 2730.0
+          },
+          "Normal": {
+            "precision": 0.6201966041108132,
+            "recall": 0.8964091965900284,
+            "f1-score": 0.7331502218466089,
+            "support": 3871.0
+          },
+          "Port_Scan": {
+            "precision": 0.9566225165562914,
+            "recall": 0.8699186991869918,
+            "f1-score": 0.911212742469642,
+            "support": 3321.0
+          },
+          "SYN_Flood": {
+            "precision": 0.9703256936067551,
+            "recall": 0.774653312788906,
+            "f1-score": 0.8615186890864304,
+            "support": 5192.0
+          },
+          "accuracy": 0.802831811565436,
+          "macro avg": {
+            "precision": 0.8229586759558906,
+            "recall": 0.7957764376726172,
+            "f1-score": 0.7988740325481526,
+            "support": 15114.0
+          },
+          "weighted avg": {
+            "precision": 0.8368836067006328,
+            "recall": 0.802831811565436,
+            "f1-score": 0.8085096322537487,
+            "support": 15114.0
+          }
+        }
+      },
+      "run_level": {
+        "runs": 186,
+        "aggregation": "mean predicted class probability across observations in each run",
+        "accuracy": 0.9086021505376344,
+        "balanced_accuracy": 0.9025958994708994,
+        "macro_f1": 0.8881974830016797,
+        "attack_vs_normal_recall": 0.9459459459459459,
+        "normal_recall": 0.9196428571428571,
+        "per_class": {
+          "Malicious_POST": {
+            "precision": 0.71875,
+            "recall": 0.8518518518518519,
+            "f1": 0.7796610169491526,
+            "support_runs": 27
+          },
+          "Normal": {
+            "precision": 0.9626168224299065,
+            "recall": 0.9196428571428571,
+            "f1": 0.9406392694063926,
+            "support_runs": 112
+          },
+          "Port_Scan": {
+            "precision": 0.9230769230769231,
+            "recall": 0.8888888888888888,
+            "f1": 0.9056603773584906,
+            "support_runs": 27
+          },
+          "SYN_Flood": {
+            "precision": 0.9047619047619048,
+            "recall": 0.95,
+            "f1": 0.926829268292683,
+            "support_runs": 20
+          }
+        },
+        "confusion_matrix": [
+          [
+            23,
+            4,
+            0,
+            0
+          ],
+          [
+            8,
+            103,
+            1,
+            0
+          ],
+          [
+            1,
+            0,
+            24,
+            2
+          ],
+          [
+            0,
+            0,
+            1,
+            19
+          ]
+        ],
+        "classification_report": {
+          "Malicious_POST": {
+            "precision": 0.71875,
+            "recall": 0.8518518518518519,
+            "f1-score": 0.7796610169491526,
+            "support": 27.0
+          },
+          "Normal": {
+            "precision": 0.9626168224299065,
+            "recall": 0.9196428571428571,
+            "f1-score": 0.9406392694063926,
+            "support": 112.0
+          },
+          "Port_Scan": {
+            "precision": 0.9230769230769231,
+            "recall": 0.8888888888888888,
+            "f1-score": 0.9056603773584906,
+            "support": 27.0
+          },
+          "SYN_Flood": {
+            "precision": 0.9047619047619048,
+            "recall": 0.95,
+            "f1-score": 0.926829268292683,
+            "support": 20.0
+          },
+          "accuracy": 0.9086021505376344,
+          "macro avg": {
+            "precision": 0.8773014125671835,
+            "recall": 0.9025958994708994,
+            "f1-score": 0.8881974830016797,
+            "support": 186.0
+          },
+          "weighted avg": {
+            "precision": 0.9152561781207773,
+            "recall": 0.9086021505376344,
+            "f1-score": 0.9107089311057851,
+            "support": 186.0
+          }
+        }
+      }
+    }
+  },
+  "warning": "Validation results select/compare models; they are not a final unbiased test estimate. Test was not opened."
+}
