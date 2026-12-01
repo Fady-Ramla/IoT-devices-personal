@@ -256,31 +256,59 @@ def configure_ovs_zones(net):
 
 
 def start_iot_simulators(net):
-    """Start one private HTTP sensor endpoint on each IoT host h5-h16."""
+    """Start the IoT devices in API-polling or IoT-branch direct-push mode.
+
+    IOT_SIMULATOR_MODE=api (default) exposes private sensor GET endpoints for
+    the Web/API poller. IOT_SIMULATOR_MODE=push sends authenticated telemetry
+    directly to the same h2 Web/API service. Both modes use the API-latest
+    38-host role/VLAN/service configuration.
+    """
     project_dir = os.path.dirname(os.path.abspath(__file__))
     simulator = os.path.join(project_dir, "iot_device_simulator.py")
+    mode = os.getenv("IOT_SIMULATOR_MODE", "api").strip().lower()
+    if mode not in {"api", "poll", "push"}:
+        raise RuntimeError("IOT_SIMULATOR_MODE must be api, poll, or push")
     port = int(os.getenv("IOT_SENSOR_PORT", "8081"))
+    interval = os.getenv("IOT_PUSH_INTERVAL", "10")
+    api_host = os.getenv("IOT_TELEMETRY_SERVER", "10.10.20.2")
+    api_port = os.getenv("IOT_TELEMETRY_SERVER_PORT", "5000")
+    push_token = LIVE_IOT_INGEST_TOKEN or os.getenv("IOT_INGEST_TOKEN", "")
     for host_id in (f"h{i}" for i in range(5, 17)):
         spec = HOSTS[host_id]
         host = net.get(host_id)
         log_path = f"/tmp/secureiot-{host_id}-iot.log"
-        command = (
-            f"python3 {simulator} --device-id {host_id} --role {spec['role']} "
-            f"--serve --listen-port {port} > {log_path} 2>&1 &"
-        )
+        if mode == "push":
+            command = (
+                "IOT_INGEST_TOKEN=%s python3 %s --device-id %s --role %s "
+                "--server %s --port %s --interval %s > %s 2>&1 &"
+                % (shlex.quote(push_token), shlex.quote(simulator),
+                   shlex.quote(host_id), shlex.quote(spec["role"]),
+                   shlex.quote(api_host), shlex.quote(api_port),
+                   shlex.quote(interval), shlex.quote(log_path))
+            )
+        else:
+            command = (
+                f"python3 {shlex.quote(simulator)} --device-id {shlex.quote(host_id)} "
+                f"--role {shlex.quote(spec['role'])} --serve --listen-port {port} "
+                f"> {shlex.quote(log_path)} 2>&1 &"
+            )
         host.cmd(command)
-    for host_id in (f"h{i}" for i in range(5, 17)):
-        host = net.get(host_id)
-        ready = host.cmd(
-            "for i in $(seq 1 20); do "
-            "curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:%s/health "
-            ">/dev/null 2>&1 && echo READY && break; sleep 0.1; done" % port
-        )
-        if "READY" not in ready:
-            raise RuntimeError("IoT sensor did not become ready: %s" % host_id)
-    info("*** IoT sensor endpoints started for h5-h16 on private TCP/%s\n", port)
+    if mode != "push":
+        for host_id in (f"h{i}" for i in range(5, 17)):
+            host = net.get(host_id)
+            ready = host.cmd(
+                "for i in $(seq 1 20); do "
+                "curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:%s/health "
+                ">/dev/null 2>&1 && echo READY && break; sleep 0.1; done" % port
+            )
+            if "READY" not in ready:
+                raise RuntimeError("IoT sensor did not become ready: %s" % host_id)
+        info("*** IoT sensor polling endpoints started for h5-h16 on private TCP/%s\n", port)
+    else:
+        if not push_token:
+            raise RuntimeError("direct-push mode requires the live Web/API ingest token")
+        info("*** IoT simulator direct-push mode started for h5-h16; destination=%s:%s\n", api_host, api_port)
     info("*** Per-device logs: /tmp/secureiot-h5-iot.log through /tmp/secureiot-h16-iot.log\n")
-
 
 def print_inventory():
     info("\n=== SecureIoT 38-host topology ===\n")
@@ -304,6 +332,8 @@ def start_live_iot_web_api(net, ingest_token):
     server = os.path.join(project_dir, "servers", "web_api_server.py")
     db_path = os.environ.get("SECUREIOT_IOT_DB", "/var/lib/secureiot/iot-telemetry.sqlite3")
     poll_interval = os.environ.get("IOT_POLL_INTERVAL", "5")
+    simulator_mode = os.getenv("IOT_SIMULATOR_MODE", "api").strip().lower()
+    polling_enabled = "0" if simulator_mode == "push" else "1"
     sensor_port = os.environ.get("IOT_SENSOR_PORT", "8081")
     get_url = os.environ.get("IOT_TELEMETRY_GET_URL", "")
     get_token = os.environ.get("IOT_TELEMETRY_GET_TOKEN", "")
@@ -312,12 +342,12 @@ def start_live_iot_web_api(net, ingest_token):
     host.cmd("pkill -f '[w]eb_api_server.py' >/dev/null 2>&1 || true")
     host.cmd("sleep 0.3")
     launch = (
-        "env SECUREIOT_IOT_DB=%s IOT_INGEST_TOKEN=%s IOT_POLLING_ENABLED=1 "
+        "env SECUREIOT_IOT_DB=%s IOT_INGEST_TOKEN=%s IOT_POLLING_ENABLED=%s "
         "IOT_POLL_INTERVAL=%s IOT_SENSOR_PORT=%s IOT_TELEMETRY_POST_URL=%s "
         "IOT_TELEMETRY_POST_TOKEN=%s IOT_TELEMETRY_GET_URL=%s "
         "IOT_TELEMETRY_GET_TOKEN=%s WEB_API_PORT=5000 python3 %s "
         "> /tmp/web_api_h2_iot_live.log 2>&1 &"
-        % (shlex.quote(db_path), shlex.quote(ingest_token),
+        % (shlex.quote(db_path), shlex.quote(ingest_token), shlex.quote(polling_enabled),
            shlex.quote(poll_interval), shlex.quote(sensor_port), shlex.quote(post_url),
            shlex.quote(post_token), shlex.quote(get_url), shlex.quote(get_token),
            shlex.quote(server))
@@ -411,6 +441,8 @@ def start_demo_services(net, live_iot_api=False):
         LIVE_IOT_INGEST_TOKEN = secrets.token_urlsafe(32)
         start_live_iot_web_api(net, LIVE_IOT_INGEST_TOKEN)
         stub_backends = (("h18", 5000, "backup-web-api"),)
+    elif os.getenv("IOT_SIMULATOR_MODE", "api").strip().lower() == "push":
+        raise RuntimeError("IOT_SIMULATOR_MODE=push requires the live IoT Web/API to be enabled")
     else:
         stub_backends = (("h2", 5000, "primary-web-api"),
                          ("h18", 5000, "backup-web-api"))

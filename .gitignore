@@ -174,3 +174,6 @@ old_dataset_backup_before_new_pipeline/
 
 # ML models stay local
 *.joblib
+
+# Local application credentials
+New_Datasets/experiments/app_v2_auth.env
