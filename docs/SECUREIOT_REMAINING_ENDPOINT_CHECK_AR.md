@@ -8,7 +8,7 @@
 
 ```bash
 export API='http://127.0.0.1:8080'
-export TOKEN='secureiot-local-demo-token-2026-abcdef'
+export TOKEN='<YOUR_LOCAL_API_TOKEN>'
 ```
 
 إذا كانت بيئة Ryu شغالة مع authentication، أضيفي هذا header إلى أوامر الـ GET:

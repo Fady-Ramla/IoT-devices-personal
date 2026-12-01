@@ -10,7 +10,7 @@
 
 ```bash
 export API=http://127.0.0.1:8080
-export TOKEN='secureiot-local-demo-token-2026-abcdef'
+export TOKEN='<YOUR_LOCAL_API_TOKEN>'
 
 curl -s "$API/topology/links" > /tmp/links.before.json
 curl -s "$API/network/events" > /tmp/events.before.json

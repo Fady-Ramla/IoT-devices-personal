@@ -22,13 +22,13 @@ git pull --ff-only origin api-runtime-latest-20261111
 
 ```bash
 export API=http://127.0.0.1:8080
-export TOKEN='secureiot-local-demo-token-2026-abcdef'
+export TOKEN='<YOUR_LOCAL_API_TOKEN>'
 ```
 
 في هذا الـ lab تم تعطيل API auth للـ GET endpoints، لكن firewall/link actions ما زالت تحتاج:
 
 ```text
-X-SecureIoT-Token: secureiot-local-demo-token-2026-abcdef
+X-SecureIoT-Token: <YOUR_LOCAL_API_TOKEN>
 ```
 
 ## 1. Baseline snapshot

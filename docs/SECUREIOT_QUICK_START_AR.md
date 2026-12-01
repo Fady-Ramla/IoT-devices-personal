@@ -182,7 +182,7 @@ h16 cat /sys/class/net/h16-eth0/address
 curl -i -X POST \
   http://127.0.0.1:8080/network/action \
   -H 'Content-Type: application/json' \
-  -H 'X-SecureIoT-Token: secureiot-local-demo-token-2026-abcdef' \
+  -H 'X-SecureIoT-Token: <YOUR_LOCAL_API_TOKEN>' \
   -d '{
     "action": "BLOCK_DEVICE",
     "mac": "00:00:00:00:00:11",
@@ -222,7 +222,7 @@ blocked_device_count: 1
 curl -i -X POST \
   http://127.0.0.1:8080/network/action \
   -H 'Content-Type: application/json' \
-  -H 'X-SecureIoT-Token: secureiot-local-demo-token-2026-abcdef' \
+  -H 'X-SecureIoT-Token: <YOUR_LOCAL_API_TOKEN>' \
   -d '{
     "action": "UNBLOCK_DEVICE",
     "mac": "00:00:00:00:00:11",

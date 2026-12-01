@@ -8,7 +8,7 @@
 
 ```bash
 export API=http://127.0.0.1:8080
-export TOKEN='secureiot-local-demo-token-2026-abcdef'
+export TOKEN='<YOUR_LOCAL_API_TOKEN>'
 ```
 
 عمليات `GET` تعمل في lab mode بدون API token لأننا نشغل:
@@ -20,7 +20,7 @@ SECUREIOT_DISABLE_API_AUTH=1
 أما عمليات `POST` الخاصة بالـ firewall وlink actions فتحتاج:
 
 ```text
-X-SecureIoT-Token: secureiot-local-demo-token-2026-abcdef
+X-SecureIoT-Token: <YOUR_LOCAL_API_TOKEN>
 ```
 
 ---

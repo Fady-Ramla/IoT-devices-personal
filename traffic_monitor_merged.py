@@ -2899,6 +2899,9 @@ class TrafficMonitorMerged(
             return {"success": False, "status": "rejected",
                     "message": "API source IP does not match the submitted flow"}
 
+        all_access = os.environ.get(
+            "SHADOW_ENFORCEMENT_ALL_ACCESS", "0"
+        ).strip().lower() in {"1", "true", "yes"}
         allow_ips = set()
         for value in os.environ.get("SHADOW_ENFORCEMENT_IPS", "").split(","):
             value = value.strip()
@@ -2908,10 +2911,6 @@ class TrafficMonitorMerged(
                 except ValueError:
                     return {"success": False, "status": "rejected",
                             "message": "invalid SHADOW_ENFORCEMENT_IPS configuration"}
-        if requested_ip not in allow_ips:
-            return {"success": False, "status": "rejected",
-                    "message": "source IP is not explicitly allowlisted for enforcement"}
-
         protected_ips = set()
         for value in os.environ.get("SECUREIOT_PROTECTED_IPS", "").split(","):
             value = value.strip()
@@ -2924,6 +2923,9 @@ class TrafficMonitorMerged(
         if requested_ip in protected_ips:
             return {"success": False, "status": "rejected",
                     "message": "source IP is protected"}
+        if not all_access and requested_ip not in allow_ips:
+            return {"success": False, "status": "rejected",
+                    "message": "source IP is not explicitly allowlisted for enforcement"}
 
         try:
             allowed_vlans = {int(v.strip()) for v in
@@ -2937,11 +2939,19 @@ class TrafficMonitorMerged(
         if topology is None:
             return {"success": False, "status": "unavailable",
                     "message": "TopologyMonitor is not available"}
+        if all_access and getattr(topology, "vlan_map_ready", False) is not True:
+            return {"success": False, "status": "unavailable",
+                    "message": "VLAN endpoint inventory is not ready"}
         mac = topology.ip_to_mac.get(requested_ip)
         if not mac or mac not in topology.host_location:
             return {"success": False, "status": "rejected",
                     "message": "source IP has no current learned host identity"}
-        if topology.ip_vlan.get(requested_ip) not in allowed_vlans:
+        try:
+            host_vlan = int(topology.ip_vlan.get(requested_ip))
+        except (TypeError, ValueError):
+            return {"success": False, "status": "rejected",
+                    "message": "source host VLAN is unknown"}
+        if host_vlan not in allowed_vlans:
             return {"success": False, "status": "rejected",
                     "message": "source host VLAN is outside enforcement scope"}
         try:
@@ -2949,6 +2959,22 @@ class TrafficMonitorMerged(
         except ValueError:
             return {"success": False, "status": "rejected",
                     "message": "learned MAC is invalid"}
+        if all_access:
+            location = topology.host_location.get(mac)
+            entry = (getattr(topology, "vlan_port_map", {}).get(tuple(location), {})
+                     if location else {})
+            if entry.get("kind") != "access" or entry.get("role") != "endpoint":
+                return {"success": False, "status": "rejected",
+                        "message": "source is not an access endpoint"}
+            try:
+                observed_mac_vlan = int(getattr(topology, "mac_vlan", {}).get(mac, -1))
+                observed_port_vlan = int(entry.get("vlan_id", -1))
+            except (TypeError, ValueError):
+                return {"success": False, "status": "rejected",
+                        "message": "source MAC/VLAN identity is invalid"}
+            if observed_mac_vlan != host_vlan or observed_port_vlan != host_vlan:
+                return {"success": False, "status": "rejected",
+                        "message": "source MAC/VLAN identity mismatch"}
 
         request_id = str(payload.get("request_id") or "").strip()
         if not request_id or len(request_id) > 200:
@@ -3087,10 +3113,24 @@ class TrafficMonitorMerged(
                 return {"success": False, "status": "unavailable",
                         "message": "TopologyMonitor is not available",
                         "action": action, "mac": mac, "ip": host_ip}
-            method = (topology.block_device if action == ACTION_BLOCK_DEVICE
-                      else topology.unblock_device)
-            result = method(mac=mac, ip=host_ip, request_id=request_id,
-                            reason=reason)
+            classifier = getattr(topology, "classify_security_target", None)
+            target = classifier(ip=host_ip, mac=mac) if callable(classifier) else {}
+            target_type = target.get("target_type") if isinstance(target, dict) else None
+            if target_type == "load_balancer":
+                method = (topology.block_load_balancer
+                          if action == ACTION_BLOCK_DEVICE
+                          else topology.unblock_load_balancer)
+                if action == ACTION_BLOCK_DEVICE:
+                    result = method(ip=host_ip, mac=mac,
+                                    request_id=request_id, reason=reason)
+                else:
+                    result = method(request_id=request_id, reason=reason)
+                result["target_type"] = "load_balancer"
+            else:
+                method = (topology.block_device if action == ACTION_BLOCK_DEVICE
+                          else topology.unblock_device)
+                result = method(mac=mac, ip=host_ip, request_id=request_id,
+                                reason=reason)
             self._record_action(
                 request_id=request_id, host_ip=host_ip, mac=mac, action=action,
                 status=result.get("status", "failed"), reason=reason)

@@ -2,7 +2,7 @@
 
 ## Merge scope and policy
 
-This branch combines the unrelated histories `api-runtime-latest-20261111` (`853a675b92530401aecae859000d1719a0ec3865`) and `iot-simulator-integration` (`ed69ca6b87cc72b3c03604189e6138386ae201aa`). The source-history merge commit must have those two parents, with API-latest first so its service/topology configuration remains the active baseline. The requested remote branch name already existed at `d51f285` and contains a follow-up blocked-flow/failover commit; that remote history is being preserved with a normal follow-up merge rather than overwritten.
+This branch combines `api-runtime-latest-20261111` (`853a675b92530401aecae859000d1719a0ec3865`) and `iot-simulator-integration` (`ed69ca6b87cc72b3c03604189e6138386ae201aa`). The first-stage source merge is `7d3310b2c8f0934d1af6baeafe2ed7c7a6c13e4b`, with API-latest first and IoT-simulator second so API-latest remains the configuration baseline. The requested remote branch already existed at `d51f28512d57a2550d74fda8aa84667bea65e17a`; the final reconciliation is a normal merge of that branch into the source merge, preserving its VIP takeover/failover history. No force-push is intended.
 
 A path-inventory check found 649 distinct tracked paths across the two source trees. Every one is present in this merge worktree except the single tracked authentication environment file intentionally removed from the merged snapshot: `New_Datasets/experiments/app_v2_auth.env`. Its placeholder replacement is `New_Datasets/experiments/app_v2_auth.env.example`. Git history is retained, so the removed credential may still be recovered from the IoT parent/history: rotate it and do not reuse it. No credential value is reproduced here.
 
@@ -14,7 +14,7 @@ The static regression audit is `tests/test_merge_branch_coverage.py`. It checks 
 |---|---|---|
 | Runtime/topology/service setup | API-latest `mininet/Real_network_topology.py`, controller/API configuration, and load-balancer behavior | IoT direct-push is selectable with `IOT_SIMULATOR_MODE=push`; API polling remains the default. IoT-specific older topology artifacts also remain in source inventory. |
 | IoT simulator | Combined `mininet/iot_device_simulator.py` | Supports private sensor-serving/polling and authenticated direct-push telemetry. The topology rejects push mode when the required live ingestion token/service is absent. |
-| Security actions | `traffic_monitor_merged.py` and `topology_monitor.py` | Static coverage includes `BLOCK`, `UNBLOCK`, `NOT_BLOCK`, device block/unblock, link isolation/restoration/metric updates, flow rerouting and path-history operations. `/shadow/verdict` validates and dispatches guarded verdicts in the active collector. |
+| Security actions | `traffic_monitor_merged.py` and `topology_monitor.py` | Static coverage includes `BLOCK`, `UNBLOCK`, `NOT_BLOCK`, device block/unblock, link isolation/restoration/metric updates, flow rerouting and path-history operations. `/shadow/verdict` retains explicit-IP allowlisting by default and the opt-in `SHADOW_ENFORCEMENT_ALL_ACCESS` path with fail-closed VLAN inventory, access-endpoint, and MAC/VLAN identity checks. |
 | Network read APIs | API-latest `runtime_network_api.py` | Topology/hosts/links/paths, switch stats, firewall, resilience, IoT telemetry, VLAN and load-balancer endpoints are audited. |
 | Network-action facade | `api/network_api.py` is the authenticated IoT-compatible standalone facade; the active collector already owns the equivalent `/network/action` route | The API-latest facade is preserved as `api/network_api_api_runtime_legacy.py`. Do not load both facades in one Ryu WSGI app; they register the same path. |
 | VLAN behavior | API-latest topology and service/VLAN configuration remains active | The IoT branch's unique 11-host `configure_ovs_vlans` helper is retained in `mininet/vlan_config_iot_legacy.py`; it is a compatibility artifact, not the active 38-host configuration. |
@@ -38,7 +38,7 @@ The four compatibility copies are byte-for-byte source snapshots; the coverage t
 - all source-tree paths remain present, except the intentionally redacted credential path above;
 - `/network/action`, `/shadow/verdict`, `/security/decision`, link isolate/restore/metric, and dataset run/status routes with their HTTP methods;
 - runtime health, IoT telemetry, topology inventory/path, stats, VLAN, load-balancer, firewall, and resilience read routes;
-- BLOCK/UNBLOCK/NOT_BLOCK markers, host block/unblock, link isolation/recovery, active-flow rerouting, and path-history operations;
+- BLOCK/UNBLOCK/NOT_BLOCK markers, host block/unblock, link isolation/recovery, active-flow rerouting, path-history operations, and guarded Shadow `ALL_ACCESS` endpoint/VLAN validation;
 - IoT poll/serve and authenticated direct-push simulator modes, API-latest topology/service configuration, and service registry behavior;
 - the two dataset builders/trainers and schemas remain distinct; both collection reports and the 162-row union metadata artifact remain readable.
 
@@ -46,16 +46,16 @@ A passing static test means the operations are present in the checked-in tree. I
 
 ## Sandbox verification completed
 
-- `python3 -m unittest discover -s tests -p 'test_*.py' -v`: 14 tests passed, covering simulator auth, telemetry-store contracts/idempotency, topology inventory, and merge coverage.
-- `python3 test_load_balancer_failover.py -v`: 6 tests passed, including primary/backup selection, failover accounting, and recovery transitions.
-- `python3 -m unittest test_dns_load_balancer test_server_polling -v`: 6 tests passed for DNS timeout handling and GET-based IoT polling/local storage.
-- `python3 mininet/test_service_registry.py` and `python3 test_attack_manager_drain_recovery.py`: both passed.
-- AST syntax parsing previously passed for 180 Python files. The Path Engine's Python tests were not run because `networkx` is not installed; `pytest` is also unavailable. No live Ryu, Mininet, OVS, VPN, Ngrok, or backend process was started in this sandbox.
+- Final full discovery: `python3 -m unittest discover -s tests -v` ran 98 tests; 94 passed and 4 errored at import time because `networkx` is unavailable for three topology/security test modules and `ryu` is unavailable for the OpenFlow test. There were no remaining assertion failures after restoring the remote branch's Shadow `ALL_ACCESS` checks and reconciling the malformed-JSON assertion with the active API-latest response.
+- Targeted regression suites passed: 50 tests across merge coverage, VIP takeover/Security dispatch, host block/reroute, SSH backend startup, and Shadow enforcement; 7 load-balancer failover tests; 6 DNS timeout and IoT polling tests; and 3 DNS-balancer health/failover tests. The merge coverage suite confirms source path retention and required operation/routes.
+- `python3 mininet/test_service_registry.py` passed; `python3 test_attack_manager_drain_recovery.py` passed both timeout/latch cleanup checks. AST parsing passed for 234 Python files.
+- `git diff --check` reports pre-existing trailing whitespace/hard linebreaks in retained source snapshots and the firewall Markdown/Python compatibility copies; no conflict markers or unmerged paths remain. No live Ryu, Mininet, OVS, VPN, Ngrok, or backend process was started in this sandbox.
 
 ## Security review
 
 - The tracked `app_v2_auth.env` was removed from the merge snapshot, replaced with a placeholder example, and is excluded by `.gitignore`.
 - Since the secret was already committed on the source branch, deleting it in this merge does not erase it from Git history. Rotate/revoke it before any shared or production deployment.
+- The known local demo API token was replaced with `<YOUR_LOCAL_API_TOKEN>` in the five endpoint/demo guides. Earlier commits may still contain that token; rotate it if it was ever used as a live credential.
 - Keep real API/control/ingest tokens out of shell history and repository files. Use the approved VM-local environment file/secret store.
 - `shadow_verdict_gate.py` is a separate dry-run-by-default helper and is **not** the live collector path. The active collector's `/shadow/verdict` route and execution method are separately covered by source inspection; live Shadow API credentials/connectivity are not tested here.
 - The standalone network facades must not be loaded together because their route overlaps.
