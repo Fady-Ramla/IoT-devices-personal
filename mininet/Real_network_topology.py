@@ -38,6 +38,7 @@ from mininet.node import OVSSwitch, RemoteController
 from mininet.topo import Topo
 
 from configure_gateway import cleanup_wan, configure_gateway, configure_wan
+from packet_mirror_lifecycle import start_packet_mirror, stop_packet_mirror
 from vlan_config_38host import (
     HOSTS, INTER_SWITCH_LINKS, NETWORKS, SWITCH_NAMES, host_cidr, gateway_for,
 )
@@ -1041,6 +1042,7 @@ def run():
     info("*** Starting 38-host SecureIoT topology\n")
     clear_vlan_port_map()
     started = False
+    packet_mirror_active = False
     try:
         net.start()
         started = True
@@ -1051,6 +1053,9 @@ def run():
         configure_wan(net.get("gw"))
         configure_gateway(net.get("gw"))
         configure_ovs_zones(net)
+        packet_mirror_active = start_packet_mirror(PROJECT_ROOT)
+        if packet_mirror_active:
+            info("*** SecureIoT packet mirrors and sender started automatically\n")
         batch_path = os.getenv("SECUREIOT_BATCH_PLAN", "").strip()
         if batch_path and os.getenv("START_DEMO_SERVICES", "0") == "1":
             raise RuntimeError(
@@ -1087,6 +1092,12 @@ def run():
             AttackCLI(net)
     finally:
         info("*** Stopping topology\n")
+        if packet_mirror_active:
+            try:
+                stop_packet_mirror(PROJECT_ROOT)
+                info("*** SecureIoT packet sender stopped and mirrors removed\n")
+            except Exception as exc:
+                info("*** WARNING: packet mirror cleanup failed: %s\n", exc)
         clear_vlan_port_map()
         cleanup_wan()
         if started:

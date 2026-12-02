@@ -307,7 +307,7 @@ def run_experiment(host, command, *, run_type, label="", attack_type="",
             _manifest.atomic_text(ACTIVE_RUN_FILE, json.dumps({
                 "run_id": run_id, "generation": generation, "status": "active",
                 "started_at": planned_time,
-            }, sort_keys=True) + "\n", mode=0o600)
+            }, sort_keys=True) + "\n", mode=0o644)
             active_run_written = True
             start_attempted = True
             ack = controller.start(run_id, generation)
@@ -356,7 +356,7 @@ def run_experiment(host, command, *, run_type, label="", attack_type="",
                     "run_id": run_id, "generation": generation,
                     "status": final_status,
                     "ended_at": get_timestamp(),
-                }, sort_keys=True) + "\n", mode=0o600)
+                }, sort_keys=True) + "\n", mode=0o644)
             except Exception as exc:
                 problems.append("active_run finalization: " + type(exc).__name__ + ": " + str(exc))
                 # Fail closed if atomic finalization fails; absence denies collection.

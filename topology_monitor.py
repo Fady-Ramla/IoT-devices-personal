@@ -87,6 +87,7 @@ ENDPOINT_BLOCK_PRIORITY = 50020
 EMERGENCY_FAILOVER_PRIORITY = 50030
 HOST_FLOW_IDLE_TIMEOUT = 30
 HOST_FLOW_HARD_TIMEOUT = 0
+LINK_AUTO_RECOVERY_SECONDS = float(os.getenv("LINK_AUTO_RECOVERY_SECONDS", "30"))
 
 
 # ================================================================
@@ -328,6 +329,9 @@ class TopologyMonitor(app_manager.RyuApp):
         # LLDP mappings disappear after OFPPortMod disables the ports.
         # edge -> ((dpid_a, port_a), (dpid_b, port_b))
         self.isolated_link_ports = {}
+        # Timers are used only for administratively isolated links, never for
+        # physical failures detected by PortStatus/LLDP.
+        self.isolated_link_recovery_timers = {}
 
         # PortStats samples used by link-utilization path selection.
         self.port_stats_previous = {}
@@ -638,8 +642,8 @@ class TopologyMonitor(app_manager.RyuApp):
                 self.vlan_map_ready = False
                 last_signature = None
             except Exception:
+                self.logger.exception("Invalid VLAN map; data forwarding is fail-closed")
                 if self.vlan_map_ready:
-                    self.logger.exception("Invalid VLAN map; data forwarding is fail-closed")
                     self._clear_tracked_forwarding_state()
                 self._delete_ssh_policy_rules()
                 self.vlan_port_map = {}
@@ -2185,8 +2189,12 @@ class TopologyMonitor(app_manager.RyuApp):
                 dpid, port_no, down)
             return False
 
-    def isolate_link(self, dpid_a, dpid_b):
-        """Physically disable both switch ports of an inter-switch link."""
+    def isolate_link(self, dpid_a, dpid_b, recovery_after=None):
+        """Disable both ports, then auto-restore unless recovery is disabled.
+
+        ``recovery_after`` is seconds; ``0`` disables automatic recovery.
+        Physical failures discovered from switch events are never overridden.
+        """
         edge = tuple(sorted((int(dpid_a), int(dpid_b))))
 
         if edge not in self.edges:
@@ -2238,23 +2246,41 @@ class TopologyMonitor(app_manager.RyuApp):
 
         self.logger.warning(
             "Link PHYSICALLY ISOLATED: %s ports=%s", edge, endpoints)
+        delay = (LINK_AUTO_RECOVERY_SECONDS if recovery_after is None
+                 else float(recovery_after))
+        if delay > 0:
+            timer = hub.spawn_after(delay, self._auto_restore_isolated_link, edge)
+            self.isolated_link_recovery_timers[edge] = timer
         self._record_topology_event({
             "event_type": "link_isolation", "status": "executed",
-            "failed_link": list(edge), "timestamp": time.time(),
+            "failed_link": list(edge), "recovery_after": delay,
+            "timestamp": time.time(),
         })
         return True
-
-    def restore_link(self, dpid_a, dpid_b):
+    def _auto_restore_isolated_link(self, edge):
+        """Restore an administratively isolated link after its recovery delay."""
+        edge = tuple(sorted((int(edge[0]), int(edge[1]))))
+        self.isolated_link_recovery_timers.pop(edge, None)
+        restored = self.restore_link(*edge, _from_timer=True)
+        if not restored and edge in self.isolated_links:
+            retry_delay = max(float(LINK_AUTO_RECOVERY_SECONDS), 1.0)
+            self.isolated_link_recovery_timers[edge] = hub.spawn_after(
+                retry_delay, self._auto_restore_isolated_link, edge)
+        return restored
+    def restore_link(self, dpid_a, dpid_b, _from_timer=False):
         """Re-enable both link ports without changing Zero-Trust state.
-
         Existing flows are not moved back automatically, avoiding route
         flapping. LLDP will rediscover the physical link after ports return.
         """
         edge = tuple(sorted((int(dpid_a), int(dpid_b))))
-
         if edge not in self.isolated_links:
             return False
-
+        timer = self.isolated_link_recovery_timers.pop(edge, None)
+        if timer is not None and not _from_timer:
+            try:
+                hub.kill(timer)
+            except Exception:
+                self.logger.debug("Could not cancel recovery timer for %s", edge)
         endpoints = self.isolated_link_ports.get(edge)
         if not endpoints:
             self.logger.warning(
@@ -2289,7 +2315,8 @@ class TopologyMonitor(app_manager.RyuApp):
             edge, endpoints)
         self._record_topology_event({
             "event_type": "link_restore", "status": "executed",
-            "restored_link": list(edge), "timestamp": time.time(),
+            "restored_link": list(edge),
+            "automatic": bool(_from_timer), "timestamp": time.time(),
         })
         return True
 

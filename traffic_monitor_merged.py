@@ -566,7 +566,19 @@ class NetworkActionController(ControllerBase):
 
         reason = data.get("reason", "REST link action")
         if action == "isolate":
-            success = topology.isolate_link(src_dpid, dst_dpid)
+            recovery_after = data.get("recovery_after")
+            try:
+                recovery_after = (None if recovery_after is None
+                                  else float(recovery_after))
+                if recovery_after is not None and not 0 <= recovery_after <= 3600:
+                    raise ValueError("recovery_after must be between 0 and 3600")
+            except (TypeError, ValueError) as exc:
+                return Response(
+                    status=400, content_type="application/json", charset="utf-8",
+                    body=json.dumps({"success": False, "status": "error",
+                                     "message": str(exc)}).encode("utf-8"))
+            success = topology.isolate_link(
+                src_dpid, dst_dpid, recovery_after=recovery_after)
         else:
             success = topology.restore_link(src_dpid, dst_dpid)
 

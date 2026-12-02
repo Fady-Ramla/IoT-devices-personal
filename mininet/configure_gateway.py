@@ -69,6 +69,12 @@ FORWARD_RULES = (
     # Server-side IoT polling: only the sensor HTTP port is allowed from
     # Services to IoT. Devices still cannot initiate telemetry pushes.
     "iptables -A FORWARD -i gw-eth0.20 -o gw-eth0.10 -p tcp --dport 8081 -j ACCEPT",
+    # Allow all five VLANs to reach the Tailscale peer HTTP test only.
+    "iptables -A FORWARD -i gw-eth0.10 -o sio-wan-gw -s 10.10.10.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
+    "iptables -A FORWARD -i gw-eth0.20 -o sio-wan-gw -s 10.10.20.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
+    "iptables -A FORWARD -i gw-eth0.30 -o sio-wan-gw -s 10.10.30.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
+    "iptables -A FORWARD -i gw-eth0.40 -o sio-wan-gw -s 10.10.40.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
+    "iptables -A FORWARD -i gw-eth0.50 -o sio-wan-gw -s 10.10.50.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
     # All other Services-to-IoT and unlisted forwarding remain denied.
 )
 

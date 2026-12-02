@@ -153,6 +153,21 @@ def close_output_socket(sock: socket.socket | None) -> None:
             pass
 
 
+def send_frame(output: socket.socket, transport: str, receiver: str,
+               port: int, frame: bytes) -> None:
+    """Send one captured Ethernet frame using the configured wire format."""
+    if not frame:
+        raise ValueError("frame must not be empty")
+    if len(frame) > MAX_FRAME:
+        raise ValueError(f"frame exceeds maximum size of {MAX_FRAME} bytes")
+    if transport == "tcp":
+        output.sendall(struct.pack("!I", len(frame)) + frame)
+    elif transport == "udp":
+        output.sendto(frame, (receiver, port))
+    else:
+        raise ValueError("transport must be 'tcp' or 'udp'")
+
+
 def run(cfg: dict[str, Any]) -> None:
     interfaces = cfg.get("_capture_interfaces") or parse_capture_interfaces(cfg["capture_interface"])
     receiver = str(cfg["receiver_ip"])
@@ -227,12 +242,8 @@ def run(cfg: dict[str, Any]) -> None:
                     continue
 
                 try:
-                    if transport == "tcp":
-                        assert output is not None
-                        output.sendall(struct.pack("!I", len(frame)) + frame)
-                    else:
-                        assert output is not None
-                        output.sendto(frame, (receiver, port))
+                    assert output is not None
+                    send_frame(output, transport, receiver, port, frame)
                 except (BrokenPipeError, ConnectionError, OSError) as exc:
                     LOG.warning(
                         "receiver send failed for frame from %s: %s; reconnecting in %.1fs",
