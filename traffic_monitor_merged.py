@@ -3120,14 +3120,24 @@ class TrafficMonitorMerged(
             if observed_mac_vlan != vlan_id or observed_port_vlan != vlan_id:
                 return {"success": False, "status": "rejected", "message": "source MAC/VLAN identity mismatch"}
         request_id = payload.get("request_id") or payload.get("observation_id")
+        raw_flow = payload.get("attack_flow")
+        attack_flow = None
+        if isinstance(raw_flow, dict):
+            attack_flow = {
+                "src_ip": raw_flow.get("src_ip") or requested_ip,
+                "dst_ip": raw_flow.get("dst_ip"),
+                "ip_proto": raw_flow.get("ip_proto"),
+                "dst_port": raw_flow.get("dst_port"),
+            }
         return self.execute_security_action(
             host_ip=requested_ip, mac=mac,
             action=ACTION_BLOCK_DEVICE if decision == "BLOCK_DEVICE" else ACTION_UNBLOCK_DEVICE,
-            request_id=request_id, reason=payload.get("reason") or "Shadow API verdict")
+            request_id=request_id, reason=payload.get("reason") or "Shadow API verdict",
+            attack_flow=attack_flow)
 
     def execute_security_action(
         self, host_ip=None, action=None, request_id=None, trust_state=None,
-        trust_score=None, reason=None, mac=None
+        trust_score=None, reason=None, mac=None, attack_flow=None
     ):
         action = str(action or "").strip().upper()
         validation = self._validate_network_decision(
@@ -3165,8 +3175,12 @@ class TrafficMonitorMerged(
             else:
                 method = (topology.block_device if action == ACTION_BLOCK_DEVICE
                           else topology.unblock_device)
-                result = method(mac=mac, ip=host_ip, request_id=request_id,
-                                reason=reason)
+                if action == ACTION_BLOCK_DEVICE:
+                    result = method(mac=mac, ip=host_ip, request_id=request_id,
+                                    reason=reason, attack_flow=attack_flow)
+                else:
+                    result = method(mac=mac, ip=host_ip, request_id=request_id,
+                                    reason=reason)
             self._record_action(
                 request_id=request_id, host_ip=host_ip, mac=mac, action=action,
                 status=result.get("status", "failed"), reason=reason)

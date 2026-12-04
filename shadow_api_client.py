@@ -632,6 +632,12 @@ def _apply_shadow_verdict(request_payload, result, metadata):
         "decision": result.get("decision"),
         "requested_src_ip": request_payload.get("src_ip"),
         "response_src_ip": result.get("response_src_ip"),
+        "attack_flow": {
+            "src_ip": request_payload.get("src_ip"),
+            "dst_ip": request_payload.get("dst_ip"),
+            "ip_proto": request_payload.get("ip_proto"),
+            "dst_port": request_payload.get("dst_port"),
+        },
         "reason": result.get("reason"),
         "confidence": result.get("confidence"),
         "request_id": metadata.get("observation_id"),

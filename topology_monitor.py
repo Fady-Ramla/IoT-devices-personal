@@ -88,6 +88,10 @@ EMERGENCY_FAILOVER_PRIORITY = 50030
 HOST_FLOW_IDLE_TIMEOUT = 30
 HOST_FLOW_HARD_TIMEOUT = 0
 LINK_AUTO_RECOVERY_SECONDS = float(os.getenv("LINK_AUTO_RECOVERY_SECONDS", "30"))
+MANUAL_LINK_RESTORE_FILE = os.getenv(
+    "SECUREIOT_MANUAL_LINK_RESTORE_FILE",
+    "/tmp/secureiot-manual-link-restore.json",
+)
 
 
 # ================================================================
@@ -418,6 +422,7 @@ class TopologyMonitor(app_manager.RyuApp):
         self._clff_last_rebuild_reason = None
         self._clff_last_error = None
 
+        self.manual_link_restore_thread = hub.spawn(self._manual_link_restore_loop)
         self.lldp_thread = hub.spawn(self._lldp_loop)
         self.port_stats_thread = hub.spawn(self._port_stats_loop)
         # Gateway internal OVS ports are created by Mininet after the
@@ -2023,23 +2028,156 @@ class TopologyMonitor(app_manager.RyuApp):
 
         self.path_engine.set_graph(self.operational_graph)
 
-    def _device_active_flow_links(self, mac):
-        """Return switch links used by active flows involving a device."""
-        links = set()
+    def _device_active_flow_links(self, mac, ip=None, attack_flow=None):
+        """Return inter-switch edges for the exact recent attack flow only."""
+        if not isinstance(attack_flow, dict):
+            # Preserve legacy broad lookup for logical-quarantine callers;
+            # physical BLOCK below rejects missing context instead of guessing.
+            links = set()
+            ip_value = str(ip).strip() if ip is not None else ""
+            for flow in self.active_flows.values():
+                if not isinstance(flow, dict):
+                    continue
+                if (mac not in (flow.get("src_mac"), flow.get("dst_mac"))
+                        and ip_value not in (flow.get("src_ip"), flow.get("dst_ip"))):
+                    continue
+                path = flow.get("path") or []
+                for index in range(len(path) - 1):
+                    try:
+                        edge = tuple(sorted((int(path[index]), int(path[index + 1]))))
+                    except (TypeError, ValueError):
+                        continue
+                    if edge[0] != edge[1]:
+                        links.add(edge)
+            return links
+        src_ip = str(attack_flow.get("src_ip") or ip or "").strip()
+        dst_ip = str(attack_flow.get("dst_ip") or "").strip()
+        try:
+            protocol = int(attack_flow.get("ip_proto"))
+        except (TypeError, ValueError):
+            protocol = None
+        try:
+            dst_port = (None if attack_flow.get("dst_port") in (None, "")
+                        else int(attack_flow.get("dst_port")))
+        except (TypeError, ValueError):
+            dst_port = None
+        if not src_ip or not dst_ip or protocol not in (1, 6, 17):
+            return set()
+
+        candidates = []
+        now = time.time()
         for flow in self.active_flows.values():
             if not isinstance(flow, dict):
                 continue
-            if mac not in (flow.get("src_mac"), flow.get("dst_mac")):
+            if (str(flow.get("src_ip") or "") != src_ip
+                    or str(flow.get("dst_ip") or "") != dst_ip):
+                continue
+            try:
+                if int(flow.get("ip_proto", -1)) != protocol:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if dst_port is not None:
+                recorded_ports = (flow.get("tcp_dst_port") if protocol == 6
+                                  else flow.get("udp_dst_port") if protocol == 17
+                                  else 0)
+                try:
+                    if int(recorded_ports) != dst_port:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            try:
+                last_seen = float(flow.get("last_seen", 0))
+            except (TypeError, ValueError):
+                continue
+            if last_seen <= 0 or now - last_seen > 120:
                 continue
             path = flow.get("path") or []
+            edges = set()
             for index in range(len(path) - 1):
                 try:
                     edge = tuple(sorted((int(path[index]), int(path[index + 1]))))
                 except (TypeError, ValueError):
                     continue
                 if edge[0] != edge[1]:
-                    links.add(edge)
-        return links
+                    edges.add(edge)
+            if edges:
+                candidates.append((last_seen, edges))
+
+        if not candidates:
+            return set()
+        # Flow identity (5-tuple as available) should select one path. If
+        # duplicate records exist, use the freshest matching observation.
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
+    def _fail_device_flow_links(self, mac, record, recovery_after=None):
+        """Physically isolate active links until an explicit manual restore."""
+        attack_flow = record.get("attack_flow")
+        if not isinstance(attack_flow, dict):
+            result = {"success": False, "status": "attack_flow_missing",
+                      "failed_links": [], "isolated_links": [],
+                      "preexisting_failures": [], "recovery_after": None,
+                      "restore_policy": "manual_only"}
+            record["security_link_failure"] = result
+            return result
+        links = self._device_active_flow_links(
+            mac, record.get("ip"), attack_flow)
+        isolated, preexisting, failed = [], [], []
+        for edge in sorted(links):
+            if edge in self.isolated_links:
+                preexisting.append(list(edge))
+                continue
+            if edge not in self.edges:
+                failed.append(list(edge))
+                continue
+            # Security BLOCK isolation is persistent. No timer is scheduled;
+            # UNBLOCK_DEVICE also deliberately does not restore physical links.
+            if self.isolate_link(*edge, recovery_after=0):
+                isolated.append(list(edge))
+            else:
+                failed.append(list(edge))
+        result = {
+            "success": bool(links) and not failed,
+            "status": ("executed" if links and not failed else
+                       ("no_matching_attack_flow" if not links else "partial_failure")),
+            "failed_links": failed,
+            "isolated_links": isolated,
+            "preexisting_failures": preexisting,
+            "recovery_after": None,
+            "restore_policy": "manual_only",
+        }
+        record["security_link_failure"] = result
+        # Do not schedule _auto_restore_security_flow_links.
+        return result
+
+    def _auto_restore_security_flow_links(self, mac, record):
+        """Record post-recovery state after physical ports are restored."""
+        if self.blocked_devices.get(mac) is not record:
+            return {"success": True, "status": "stale_block_record"}
+        links = record.get("security_link_failure", {}).get("isolated_links", [])
+        restored = [
+            list(edge) for edge in links
+            if tuple(sorted((int(edge[0]), int(edge[1]))))
+            not in self.isolated_links
+        ]
+        pending = [
+            list(edge) for edge in links
+            if tuple(sorted((int(edge[0]), int(edge[1]))))
+            in self.isolated_links
+        ]
+        result = {
+            "success": not pending,
+            "status": "auto_restored" if not pending else "restore_pending",
+            "restored": restored,
+            "failed": pending,
+        }
+        record["security_link_recovery_result"] = result
+        self.logger.info(
+            "Physical security link recovery for %s: restored=%s pending=%s",
+            mac, restored, pending,
+        )
+        return result
 
     def _quarantine_device_flow_links(self, mac, record):
         """Logically fail host-flow links and reroute innocent flows."""
@@ -2267,6 +2405,37 @@ class TopologyMonitor(app_manager.RyuApp):
             self.isolated_link_recovery_timers[edge] = hub.spawn_after(
                 retry_delay, self._auto_restore_isolated_link, edge)
         return restored
+    def _manual_link_restore_loop(self):
+        """Consume local one-shot requests to restore isolated links manually."""
+        request_file = Path(MANUAL_LINK_RESTORE_FILE)
+        while True:
+            try:
+                if request_file.exists():
+                    # Remove first so a malformed request cannot be replayed forever.
+                    payload = json.loads(request_file.read_text(encoding="utf-8"))
+                    request_file.unlink(missing_ok=True)
+                    links = payload.get("links", []) if isinstance(payload, dict) else []
+                    if not isinstance(links, list):
+                        raise ValueError("links must be a list of [dpid_a, dpid_b]")
+                    for item in links:
+                        if not isinstance(item, (list, tuple)) or len(item) != 2:
+                            self.logger.warning("Manual link restore ignored invalid edge: %r", item)
+                            continue
+                        try:
+                            edge = tuple(sorted((int(item[0]), int(item[1]))))
+                        except (TypeError, ValueError):
+                            self.logger.warning("Manual link restore ignored invalid edge: %r", item)
+                            continue
+                        if self.restore_link(*edge):
+                            self.logger.warning("Manual physical link restore completed: %s", edge)
+                        else:
+                            self.logger.error("Manual physical link restore failed or link is not isolated: %s", edge)
+            except FileNotFoundError:
+                pass
+            except Exception:
+                self.logger.exception("Manual link restore request processing failed")
+            hub.sleep(0.5)
+
     def restore_link(self, dpid_a, dpid_b, _from_timer=False):
         """Re-enable both link ports without changing Zero-Trust state.
         Existing flows are not moved back automatically, avoiding route
@@ -2693,13 +2862,9 @@ class TopologyMonitor(app_manager.RyuApp):
                                port_field, tracked_ssh_port),
                 )
 
-        if any(isinstance(flow, dict) and flow.get("src_mac") == src_mac
-               and flow.get("dst_ip") == ip_pkt.dst
-               for flow in self.active_flows.values()):
-            return
-
         protocol = int(ip_pkt.proto)
-        dst_port = int(tcp_pkt.dst_port) if tcp_pkt is not None else None
+        dst_port = (int(tcp_pkt.dst_port) if tcp_pkt is not None else
+                    int(udp_pkt.dst_port) if udp_pkt is not None else None)
         flow_id = ("ipv4", int(vlan_id), src_mac, ip_pkt.dst, protocol, dst_port)
         self.register_active_flow(
             flow_id,
@@ -3925,15 +4090,33 @@ class TopologyMonitor(app_manager.RyuApp):
             for existing_id, existing in list(self.active_flows.items()):
                 if existing_id == flow_id or not isinstance(existing, dict):
                     continue
+                same_protocol = (
+                    existing.get("ip_proto") is None
+                    or flow_data.get("ip_proto") is None
+                    or existing.get("ip_proto") == flow_data.get("ip_proto")
+                )
+                same_ports = all(
+                    existing.get(field) is None
+                    or flow_data.get(field) is None
+                    or existing.get(field) == flow_data.get(field)
+                    for field in (
+                        "tcp_src_port", "tcp_dst_port",
+                        "udp_src_port", "udp_dst_port",
+                    )
+                )
                 if (existing.get("src_ip") == src_ip
                         and existing.get("dst_ip") == dst_ip
-                        and existing.get("vlan_id") == vlan_id):
+                        and existing.get("vlan_id") == vlan_id
+                        and same_protocol and same_ports):
                     # Prefer the richer gateway-aware IPv4 observation when
                     # the forwarding path reports the same packet afterward.
                     if (existing.get("destination_type") == "gateway"
                             and flow_data.get("destination_type") != "gateway"):
                         return
-                    for field in ("ip_proto", "icmp_type"):
+                    for field in (
+                        "ip_proto", "icmp_type", "tcp_src_port",
+                        "tcp_dst_port", "udp_src_port", "udp_dst_port",
+                    ):
                         if field not in flow_data and field in existing:
                             flow_data[field] = existing[field]
                     if previous_flow is None:
@@ -5289,7 +5472,7 @@ class TopologyMonitor(app_manager.RyuApp):
             "active_reasons": sorted(reasons),
         }
 
-    def block_device(self, mac, ip=None, request_id=None, reason=None):
+    def block_device(self, mac, ip=None, request_id=None, reason=None, attack_flow=None):
         """Block a MAC and activate VIP takeover only after h38 is confirmed."""
         mac = self.normalize_device_mac(mac)
 
@@ -5316,6 +5499,7 @@ class TopologyMonitor(app_manager.RyuApp):
             "mac": mac,
             "macs": list(block_macs),
             "ip": ip,
+            "attack_flow": attack_flow,
             "request_id": request_id,
             "reason": reason,
             "blocked_at": time.time(),
@@ -5436,12 +5620,26 @@ class TopologyMonitor(app_manager.RyuApp):
         success = not failed
 
         security_routes = None
+        security_link_failure = None
         if success:
-            self._quarantine_device_flow_links(mac, record)
-            security_routes = dict(record.get("security_reroute_result") or {})
+            # Every confirmed BLOCK fails the active physical path, regardless
+            # of endpoint role (IoT, backend, DNS, or the load balancer). Port
+            # status/topology events trigger ResilienceEngine rerouting; do not
+            # add a parallel logical quarantine to the shared graph here.
+            security_link_failure = self._fail_device_flow_links(mac, record)
+            security_routes = {
+                "success": security_link_failure.get("success", False),
+                "rerouted": 0,
+                "failed": 0,
+                "status": (
+                    "awaiting_physical_topology_event"
+                    if security_link_failure.get("isolated_links")
+                    else security_link_failure.get("status")
+                ),
+            }
             if not security_routes.get("success", False):
                 self.logger.error(
-                    "BLOCK_DEVICE %s enforced, but innocent-flow reroute "
+                    "BLOCK_DEVICE %s enforced, but physical link failure "
                     "was incomplete: %s", mac, security_routes
                 )
 
@@ -5450,15 +5648,18 @@ class TopologyMonitor(app_manager.RyuApp):
             mac, ip, confirmed, failed, request_id, reason
         )
 
+        route_failure = bool(
+            security_routes and not security_routes.get("success", False)
+        )
+        link_failure = bool(
+            security_link_failure and
+            not security_link_failure.get("success", False)
+        )
         return {
-            "success": success and not (
-                security_routes and not security_routes.get("success", False)
-            ),
-            "status": (
-                "partial_failure" if success and security_routes and
-                not security_routes.get("success", False) else
-                ("executed" if success else "partial_failure")
-            ),
+            "success": success and not route_failure and not link_failure,
+            "status": "partial_failure" if success and (
+                route_failure or link_failure
+            ) else ("executed" if success else "partial_failure"),
             "action": "BLOCK_DEVICE",
             "mac": mac,
             "ip": ip,
@@ -5466,6 +5667,7 @@ class TopologyMonitor(app_manager.RyuApp):
             "failed_switches": failed,
             "vip_takeover": vip_result,
             "security_routes": security_routes,
+            "security_link_failure": security_link_failure,
             "request_id": request_id,
         }
 
@@ -5745,10 +5947,19 @@ class TopologyMonitor(app_manager.RyuApp):
                 "request_id": request_id,
             }
 
+        # Physical links intentionally remain down after UNBLOCK_DEVICE.
+        # Restore them only through the local manual restore request file.
+        security_link_restore = {
+            "success": True,
+            "restored": [],
+            "failed": [],
+            "status": "manual_restore_required",
+        }
         self.blocked_devices.pop(mac, None)
         route_restore = self._restore_device_flow_links(mac, record or {})
 
         route_restore_success = bool(route_restore.get("success", False))
+        route_restore_success = route_restore_success and security_link_restore["success"]
 
         self.logger.info(
             "UNBLOCK_DEVICE %s ip=%s request_id=%s reason=%s",
@@ -5763,6 +5974,7 @@ class TopologyMonitor(app_manager.RyuApp):
             "ip": ip,
             "switches": [dp.id for dp in datapaths],
             "security_routes": route_restore,
+            "security_link_restore": security_link_restore,
             "request_id": request_id,
         }
 
@@ -5885,3 +6097,5 @@ class TopologyMonitor(app_manager.RyuApp):
         self.logger.info("Changes: %d", self.topology_change_count)
         self.logger.info("CLFF usable: %s", self._clff_usable())
         self.logger.info("=======================================")
+
+	
