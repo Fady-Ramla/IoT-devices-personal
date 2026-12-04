@@ -2112,17 +2112,32 @@ class TopologyMonitor(app_manager.RyuApp):
         return candidates[0][1]
 
     def _fail_device_flow_links(self, mac, record, recovery_after=None):
-        """Physically isolate active links until an explicit manual restore."""
+        """Isolate links for controller-tracked flows until manual restore.
+
+        Security decisions identify the endpoint, not an individual flow. When
+        no flow context is supplied, infer affected paths from the controller's
+        current active-flow registry using the endpoint MAC/IP.
+        """
         attack_flow = record.get("attack_flow")
-        if not isinstance(attack_flow, dict):
-            result = {"success": False, "status": "attack_flow_missing",
-                      "failed_links": [], "isolated_links": [],
-                      "preexisting_failures": [], "recovery_after": None,
-                      "restore_policy": "manual_only"}
-            record["security_link_failure"] = result
-            return result
         links = self._device_active_flow_links(
             mac, record.get("ip"), attack_flow)
+        flow_source = ("security_attack_flow" if isinstance(attack_flow, dict)
+                       else "controller_active_flows")
+        if not links:
+            # The MAC drop rule is still an effective block. A missing active
+            # path means there is nothing to physically isolate or reroute.
+            result = {
+                "success": True,
+                "status": "no_active_path",
+                "failed_links": [],
+                "isolated_links": [],
+                "preexisting_failures": [],
+                "recovery_after": None,
+                "restore_policy": "manual_only",
+                "flow_source": flow_source,
+            }
+            record["security_link_failure"] = result
+            return result
         isolated, preexisting, failed = [], [], []
         for edge in sorted(links):
             if edge in self.isolated_links:
@@ -2138,14 +2153,14 @@ class TopologyMonitor(app_manager.RyuApp):
             else:
                 failed.append(list(edge))
         result = {
-            "success": bool(links) and not failed,
-            "status": ("executed" if links and not failed else
-                       ("no_matching_attack_flow" if not links else "partial_failure")),
+            "success": not failed,
+            "status": "executed" if not failed else "partial_failure",
             "failed_links": failed,
             "isolated_links": isolated,
             "preexisting_failures": preexisting,
             "recovery_after": None,
             "restore_policy": "manual_only",
+            "flow_source": flow_source,
         }
         record["security_link_failure"] = result
         # Do not schedule _auto_restore_security_flow_links.
