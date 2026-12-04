@@ -13,6 +13,7 @@ Five VLAN subinterfaces retain the existing gateway addresses:
 import os
 import re
 import subprocess
+import ipaddress
 
 
 GATEWAY_PARENT_INTERFACE = "gw-eth0"
@@ -31,9 +32,30 @@ GATEWAY_VLAN_MACS = {
     50: "02:50:00:00:00:01",
 }
 
+TAILSCALE_PEER_IP = os.getenv("SECUREIOT_TAILSCALE_PEER_IP", "100.104.136.59").strip()
+try:
+    TAILSCALE_PEER_IP = str(ipaddress.IPv4Address(TAILSCALE_PEER_IP))
+except ipaddress.AddressValueError as exc:
+    raise RuntimeError("SECUREIOT_TAILSCALE_PEER_IP must be an IPv4 address") from exc
+TAILSCALE_VLAN_SUBNETS = {
+    10: "10.10.10.0/24",
+    20: "10.10.20.0/24",
+    30: "10.10.30.0/24",
+    40: "10.10.40.0/24",
+    50: "10.10.50.0/24",
+}
+
 FORWARD_RULES = (
     # Permit return traffic for connections admitted below.
     "iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+    # Tailscale peer tests and live mirrored-packet forwarding. These narrow
+    # rules are installed on every Mininet start, ahead of broader VLAN rules.
+    *tuple(
+        "iptables -A FORWARD -i gw-eth0.%d -o sio-wan-gw -s %s -d %s -p %s --dport %d -j ACCEPT"
+        % (vlan_id, subnet, TAILSCALE_PEER_IP, protocol, port)
+        for vlan_id, subnet in TAILSCALE_VLAN_SUBNETS.items()
+        for protocol, port in (("tcp", 80), ("udp", 41641))
+    ),
     # Services may reach the host WAN for the server-side ngrok POST. IoT
     # devices remain isolated from the WAN and can only be polled on :8081.
     "iptables -A FORWARD -i gw-eth0.20 -o sio-wan-gw -j ACCEPT",
@@ -69,12 +91,6 @@ FORWARD_RULES = (
     # Server-side IoT polling: only the sensor HTTP port is allowed from
     # Services to IoT. Devices still cannot initiate telemetry pushes.
     "iptables -A FORWARD -i gw-eth0.20 -o gw-eth0.10 -p tcp --dport 8081 -j ACCEPT",
-    # Allow all five VLANs to reach the Tailscale peer HTTP test only.
-    "iptables -A FORWARD -i gw-eth0.10 -o sio-wan-gw -s 10.10.10.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
-    "iptables -A FORWARD -i gw-eth0.20 -o sio-wan-gw -s 10.10.20.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
-    "iptables -A FORWARD -i gw-eth0.30 -o sio-wan-gw -s 10.10.30.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
-    "iptables -A FORWARD -i gw-eth0.40 -o sio-wan-gw -s 10.10.40.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
-    "iptables -A FORWARD -i gw-eth0.50 -o sio-wan-gw -s 10.10.50.0/24 -d 100.104.136.59 -p tcp --dport 80 -j ACCEPT",
     # All other Services-to-IoT and unlisted forwarding remain denied.
 )
 
@@ -140,6 +156,21 @@ def configure_wan(gateway):
                     "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"])
     _host_iptables("filter", ["-I"], "FORWARD",
                    ["-s", "10.10.0.0/16", "-i", WAN_HOST_INTERFACE, "-o", wan, "-j", "ACCEPT"])
+    # Route only the explicit peer services over Tailscale. Do not masquerade:
+    # the receiving peer should see the original 10.10.x.x host address.
+    _host_iptables("filter", ["-I"], "FORWARD",
+                   ["-i", WAN_HOST_INTERFACE, "-o", "tailscale0",
+                    "-s", "10.10.0.0/16", "-d", TAILSCALE_PEER_IP,
+                    "-p", "tcp", "--dport", "80", "-j", "ACCEPT"])
+    _host_iptables("filter", ["-I"], "FORWARD",
+                   ["-i", WAN_HOST_INTERFACE, "-o", "tailscale0",
+                    "-s", "10.10.0.0/16", "-d", TAILSCALE_PEER_IP,
+                    "-p", "udp", "--dport", "41641", "-j", "ACCEPT"])
+    _host_iptables("filter", ["-I"], "FORWARD",
+                   ["-i", "tailscale0", "-o", WAN_HOST_INTERFACE,
+                    "-s", TAILSCALE_PEER_IP, "-d", "10.10.0.0/16",
+                    "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED",
+                    "-j", "ACCEPT"])
     _host_iptables("nat", ["-A"], "POSTROUTING",
                    ["-s", "10.10.0.0/16", "-o", wan, "-j", "MASQUERADE"])
     print("[gateway] WAN/NAT configured via %s (Services VLAN egress only)" % wan)
