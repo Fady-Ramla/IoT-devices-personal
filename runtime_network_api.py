@@ -1630,7 +1630,9 @@ class RuntimeNetworkController(ControllerBase):
                               "event_count": result.get("event_count", len(self.network_event_store)),
                               "recovery_count": result.get("recovery_count", 0),
                               "last_event_at": result.get("last_event_at"), "last_recovery": result.get("last_recovery"),
-                              "last_event": result.get("last_event"), "last_error": None if service else "ResilienceEngine unavailable"})
+                              "last_event": result.get("last_event"),
+                              "recovery_history": result.get("recovery_history", []),
+                              "last_error": None if service else "ResilienceEngine unavailable"})
 
     @api_auth_required
     @route("runtime_resilience_legacy", "/runtime/resilience", methods=["GET"])

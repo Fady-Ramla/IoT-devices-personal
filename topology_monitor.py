@@ -3361,37 +3361,67 @@ class TopologyMonitor(app_manager.RyuApp):
         return fields
 
     def _install_path(self, path, src_mac, dst_mac, vlan_id=None,
-                      dst_location=None, extra_match=None):
-        """
-        Install priority-100 rules along `path`, INCLUDING the last hop
-        to the destination host port. The reverse direction is installed
-        only when the path starts on the source host's switch.
-        """
-
+                      dst_location=None, extra_match=None,
+                      confirm_install=False):
+        """Install a path; optionally require BarrierReply on every switch."""
         if vlan_id is None:
             vlan_id = self.mac_vlan.get(src_mac)
+
         if vlan_id not in ALLOWED_VLANS:
-            return False
+            return {
+                "success": False,
+                "status": "invalid_vlan",
+                "switch_results": [],
+            } if confirm_install else False
 
         dst_loc = dst_location or self.host_location.get(dst_mac)
         src_loc = self.host_location.get(src_mac)
 
         if not path or dst_loc is None:
+            return {
+                "success": False,
+                "status": "missing_path_or_destination",
+                "switch_results": [],
+            } if confirm_install else False
+
+        path = list(path)
+
+        if path[-1] != int(dst_loc[0]):
+            return {
+                "success": False,
+                "status": "destination_switch_mismatch",
+                "switch_results": [],
+            } if confirm_install else False
+
+        if confirm_install:
+            return self._install_path_confirmed(
+                path, src_mac, dst_mac, vlan_id,
+                dst_loc, src_loc, extra_match
+            )
+
+        forward_ok = self._install_direction(
+            path, src_mac, dst_mac, dst_loc[1], vlan_id,
+            extra_match=extra_match,
+        )
+
+        if not forward_ok:
             return False
 
-        dst_dpid, dst_port = dst_loc
+        if (
+            src_loc is not None
+            and int(src_loc[0]) == int(path[0])
+            and self.host_location.get(dst_mac) is not None
+        ):
+            reverse_ok = self._install_direction(
+                list(reversed(path)),
+                dst_mac,
+                src_mac,
+                src_loc[1],
+                vlan_id,
+            )
 
-        if path[-1] != dst_dpid:
-            return False
-
-        self._install_direction(
-            path, src_mac, dst_mac, dst_port, vlan_id,
-            extra_match=extra_match)
-
-        if (src_loc is not None and src_loc[0] == path[0]
-                and self.host_location.get(dst_mac) is not None):
-            self._install_direction(
-                list(reversed(path)), dst_mac, src_mac, src_loc[1], vlan_id)
+            if not reverse_ok:
+                return False
 
         return True
 
@@ -3456,6 +3486,265 @@ class TopologyMonitor(app_manager.RyuApp):
                 track_key=track_key or ("path", vlan_id, eth_src, eth_dst))
 
         return True
+
+    def _install_path_confirmed(self, path, src_mac, dst_mac, vlan_id,
+                                dst_loc, src_loc, extra_match=None):
+        """Build both path directions, then confirm each switch batch by barrier."""
+        pending = {}
+
+        def collect_direction(
+            route, eth_src, eth_dst, final_port, match_extra=None
+        ):
+            source_location = self.host_location.get(eth_src)
+
+            if source_location is None:
+                return False
+
+            hops = []
+
+            for index in range(len(route) - 1):
+                out_link = self.link_to_port.get(
+                    (route[index], route[index + 1])
+                )
+
+                if out_link is None:
+                    self.logger.warning(
+                        "Missing port mapping s%d->s%d",
+                        route[index], route[index + 1]
+                    )
+                    return False
+
+                if index == 0:
+                    ingress = source_location[1]
+                else:
+                    in_link = self.link_to_port.get(
+                        (route[index - 1], route[index])
+                    )
+
+                    if in_link is None:
+                        self.logger.warning(
+                            "Missing ingress mapping s%d->s%d",
+                            route[index - 1], route[index]
+                        )
+                        return False
+
+                    ingress = in_link[1]
+
+                hops.append((route[index], ingress, out_link[0]))
+
+            if len(route) == 1:
+                final_ingress = source_location[1]
+            else:
+                last_link = self.link_to_port.get(
+                    (route[-2], route[-1])
+                )
+
+                if last_link is None:
+                    self.logger.warning(
+                        "Missing final ingress mapping s%d->s%d",
+                        route[-2], route[-1]
+                    )
+                    return False
+
+                final_ingress = last_link[1]
+
+            hops.append((route[-1], final_ingress, final_port))
+
+            track_key = ("path", vlan_id, eth_src, eth_dst)
+
+            for dpid, in_port, out_port in hops:
+                datapath = self.datapaths.get(dpid)
+
+                if datapath is None:
+                    self.logger.warning(
+                        "Cannot confirm path: s%d is disconnected", dpid
+                    )
+                    return False
+
+                actions = self._flow_output_actions(
+                    datapath, in_port, out_port,
+                    vlan_id, source_mac=eth_src
+                )
+
+                if actions is None:
+                    self.logger.warning(
+                        "Cannot build VLAN %d action on s%d:%d->%d",
+                        vlan_id, dpid, in_port, out_port
+                    )
+                    return False
+
+                port_info = self.vlan_port_map.get(
+                    (int(dpid), int(in_port))
+                )
+
+                if not isinstance(port_info, dict):
+                    self.logger.warning(
+                        "Missing VLAN metadata on s%d:%d",
+                        dpid, in_port
+                    )
+                    return False
+
+                match_fields = {
+                    "in_port": in_port,
+                    "eth_src": eth_src,
+                    "eth_dst": eth_dst,
+                    "vlan_vid": (
+                        OFPVID_PRESENT | vlan_id
+                        if port_info.get("kind") == "trunk"
+                        else OFPVID_NONE
+                    ),
+                }
+
+                match_fields.update(match_extra or {})
+
+                parser = datapath.ofproto_parser
+                match = parser.OFPMatch(**match_fields)
+                ofproto = datapath.ofproto
+
+                flow_mod = parser.OFPFlowMod(
+                    datapath=datapath,
+                    priority=REROUTE_PRIORITY,
+                    match=match,
+                    instructions=[
+                        parser.OFPInstructionActions(
+                            ofproto.OFPIT_APPLY_ACTIONS,
+                            actions
+                        )
+                    ],
+                    idle_timeout=HOST_FLOW_IDLE_TIMEOUT,
+                    hard_timeout=HOST_FLOW_HARD_TIMEOUT,
+                )
+
+                pending.setdefault(int(dpid), []).append({
+                    "datapath": datapath,
+                    "message": flow_mod,
+                    "match": match,
+                    "priority": REROUTE_PRIORITY,
+                    "track_key": track_key,
+                })
+
+            return True
+
+        if not collect_direction(
+            path, src_mac, dst_mac, dst_loc[1], extra_match
+        ):
+            return {
+                "success": False,
+                "status": "forward_rule_build_failed",
+                "confirmed_switches": [],
+                "failed_switches": [],
+                "switch_results": [],
+            }
+
+        if (
+            src_loc is not None
+            and int(src_loc[0]) == int(path[0])
+            and self.host_location.get(dst_mac) is not None
+        ):
+            if not collect_direction(
+                list(reversed(path)),
+                dst_mac,
+                src_mac,
+                src_loc[1]
+            ):
+                return {
+                    "success": False,
+                    "status": "reverse_rule_build_failed",
+                    "confirmed_switches": [],
+                    "failed_switches": [],
+                    "switch_results": [],
+                }
+
+        if not pending:
+            return {
+                "success": False,
+                "status": "empty_path_batch",
+                "confirmed_switches": [],
+                "failed_switches": [],
+                "switch_results": [],
+            }
+
+        switch_results = []
+        confirmed = []
+        failed = []
+
+        for switch_id in sorted(pending):
+            entries = pending[switch_id]
+            datapath = self.datapaths.get(switch_id)
+
+            if datapath is None:
+                result = {
+                    "success": False,
+                    "status": "disconnected",
+                    "barrier_received": False,
+                    "openflow_errors": [],
+                    "error": "datapath unavailable",
+                }
+            else:
+                try:
+                    result = self._send_security_flow_batch(
+                        datapath,
+                        [entry["message"] for entry in entries]
+                    )
+                except Exception as exc:
+                    self.logger.exception(
+                        "Path FlowMod confirmation raised on s%d",
+                        switch_id
+                    )
+                    result = {
+                        "success": False,
+                        "status": "exception",
+                        "barrier_received": False,
+                        "openflow_errors": [],
+                        "error": str(exc),
+                    }
+
+            ok = bool(result.get("success"))
+
+            switch_results.append({
+                "dpid": int(switch_id),
+                "success": ok,
+                "status": result.get("status", "unknown"),
+                "barrier_received": bool(
+                    result.get("barrier_received")
+                ),
+                "barrier_error_received": bool(
+                    result.get("barrier_error_received")
+                ),
+                "openflow_errors": list(
+                    result.get("openflow_errors") or []
+                ),
+                "error": result.get("error"),
+                "flow_mod_count": len(entries),
+            })
+
+            if ok:
+                confirmed.append(int(switch_id))
+
+                for entry in entries:
+                    self.installed_flows[(
+                        int(switch_id),
+                        entry["priority"],
+                        entry["track_key"]
+                    )] = entry["match"]
+            else:
+                failed.append(int(switch_id))
+
+        success = (
+            not failed
+            and len(confirmed) == len(pending)
+        )
+
+        return {
+            "success": success,
+            "status": "confirmed" if success else "partial_install",
+            "flow_mod_count": sum(
+                len(entries) for entries in pending.values()
+            ),
+            "confirmed_switches": confirmed,
+            "failed_switches": failed,
+            "switch_results": switch_results,
+        }
 
     def _install_output_flow(self, datapath, in_port, dst_mac, out_port, vlan_id,
                              extra_match=None):
@@ -3871,160 +4160,302 @@ class TopologyMonitor(app_manager.RyuApp):
         }
         return bool(path_edges & failed)
 
-    def reroute_active_flows(self, failed_links=None):
-        """Reroute active flows after a physical topology failure.
+    def reroute_active_flows(self, failed_links=None, confirm_install=False):
+        """Reroute affected flows and return per-flow installation evidence."""
+        active_items = list(self.active_flows.items())
 
-        ResilienceEngine orchestrates the recovery request. PathEngine
-        selects an operational path, while TopologyMonitor installs the
-        resulting OpenFlow rules. When failed_links is supplied, only flows
-        whose current path traverses a failed edge are rerouted.
-        """
-        if not self.active_flows:
-            self.logger.info(
-                "SELF-HEALING: No active flows to reroute"
-            )
+        if not active_items:
+            # RECOVERY_RETURN_COMPAT_EARLY
+            if not confirm_install:
+                return {"success": True, "rerouted": 0, "failed": 0}
             return {
                 "success": True,
+                "status": "no_active_flows",
+                "active_flows": 0,
+                "considered": 0,
+                "skipped": 0,
                 "rerouted": 0,
-                "failed": 0
+                "failed": 0,
+                "confirm_install": bool(confirm_install),
+                "flow_results": [],
             }
 
         rerouted = 0
         failed = 0
+        skipped = 0
+        considered = 0
+        flow_results = []
+
+        normalized_links = sorted(
+            tuple(sorted((int(a), int(b))))
+            for a, b in (failed_links or ())
+        )
 
         self.logger.warning(
             "SELF-HEALING: Starting recovery for %d active flow(s) "
-            "failed_links=%s",
-            len(self.active_flows),
-            sorted(failed_links or ()),
+            "failed_links=%s confirm_install=%s",
+            len(active_items), normalized_links, confirm_install,
         )
 
-        for flow_id, flow in list(self.active_flows.items()):
+        def add_result(flow_id, flow, old_path, status, **extra):
+            row = {
+                "flow_id": str(flow_id),
+                "source_ip": (
+                    flow.get("src_ip") if isinstance(flow, dict) else None
+                ),
+                "destination_ip": (
+                    flow.get("dst_ip") if isinstance(flow, dict) else None
+                ),
+                "source_mac": (
+                    flow.get("src_mac") if isinstance(flow, dict) else None
+                ),
+                "destination_mac": (
+                    flow.get("dst_mac") if isinstance(flow, dict) else None
+                ),
+                "vlan_id": (
+                    flow.get("vlan_id") if isinstance(flow, dict) else None
+                ),
+                "old_path": list(old_path or []),
+                "new_path": None,
+                "status": status,
+            }
+
+            row.update(extra)
+            flow_results.append(row)
+
+        for flow_id, flow in active_items:
             if not isinstance(flow, dict):
-                self.logger.warning(
-                    "SELF-HEALING: Invalid flow record flow=%s",
-                    flow_id
-                )
                 failed += 1
+                add_result(
+                    flow_id, None, [], "invalid_flow_record"
+                )
                 continue
 
             src_mac = flow.get("src_mac")
             dst_mac = flow.get("dst_mac")
             src_ip = flow.get("src_ip")
             dst_ip = flow.get("dst_ip")
-            old_path = flow.get("path") or []
+            old_path = list(flow.get("path") or [])
 
-            if ((src_mac and self.is_device_blocked(src_mac)) or
-                    (dst_mac and self.is_device_blocked(dst_mac))):
-                self.logger.info(
-                    "SELF-HEALING: keeping blocked-endpoint flow=%s blocked",
-                    flow_id,
+            if (
+                (src_mac and self.is_device_blocked(src_mac))
+                or (dst_mac and self.is_device_blocked(dst_mac))
+            ):
+                skipped += 1
+                add_result(
+                    flow_id, flow, old_path,
+                    "skipped_blocked_endpoint"
                 )
                 continue
 
             if (
                 failed_links is not None
-                and not self._path_uses_failed_link(old_path, failed_links)
+                and not self._path_uses_failed_link(
+                    old_path, failed_links
+                )
             ):
-                self.logger.info(
-                    "SELF-HEALING: keeping unaffected flow=%s path=%s",
-                    flow_id,
-                    old_path,
+                skipped += 1
+                add_result(
+                    flow_id, flow, old_path, "skipped_unaffected"
                 )
                 continue
+
+            considered += 1
 
             if not src_mac:
-                self.logger.warning(
-                    "SELF-HEALING: Missing source MAC information for flow=%s",
-                    flow_id
-                )
                 failed += 1
+                add_result(
+                    flow_id, flow, old_path, "missing_source_mac"
+                )
                 continue
 
-            src_location = self.host_location.get(src_mac)
-            dst_location = self.host_location.get(dst_mac)
-            if dst_location is None and flow.get("destination_type") == "gateway":
+            src_loc = self.host_location.get(src_mac)
+            dst_loc = self.host_location.get(dst_mac)
+
+            if (
+                dst_loc is None
+                and flow.get("destination_type") == "gateway"
+            ):
                 try:
-                    dst_location = (
+                    dst_loc = (
                         int(flow["dst_dpid"]),
-                        int(flow["dst_port"]),
+                        int(flow["dst_port"])
                     )
                 except (KeyError, TypeError, ValueError):
-                    dst_location = None
+                    dst_loc = None
 
-            if not src_location or not dst_location:
-                self.logger.warning(
-                    "SELF-HEALING: Cannot locate flow=%s src=%s dst=%s",
-                    flow_id,
-                    src_ip or src_mac,
-                    dst_ip or dst_mac
-                )
+            if not src_loc or not dst_loc:
                 failed += 1
+                add_result(
+                    flow_id, flow, old_path,
+                    "endpoint_location_unavailable",
+                    error="cannot locate source or destination"
+                )
                 continue
 
-            src_dpid = src_location[0]
-            dst_dpid = dst_location[0]
-
-            backup_result = self.path_engine.get_backup_path(
+            backup = self.path_engine.get_backup_path(
                 current_path=old_path,
-                src=src_dpid,
-                dst=dst_dpid,
+                src=src_loc[0],
+                dst=dst_loc[0],
                 graph=self.operational_graph,
                 network_state=self.path_engine.network_state,
             )
-            new_path = backup_result.get("path")
+
+            new_path = (
+                backup.get("path")
+                if isinstance(backup, dict)
+                else None
+            )
 
             if not new_path:
-                self.logger.warning(
-                    "SELF-HEALING: No operational path for flow=%s",
-                    flow_id
-                )
                 failed += 1
+                add_result(
+                    flow_id, flow, old_path,
+                    "no_operational_backup_path"
+                )
+                continue
+
+            new_path = list(new_path)
+
+            if new_path == old_path:
+                skipped += 1
+                add_result(
+                    flow_id, flow, old_path,
+                    "skipped_unchanged_path",
+                    new_path=new_path
+                )
                 continue
 
             try:
-                installed = self._install_path(
-                    new_path,
-                    src_mac,
-                    dst_mac,
-                    flow.get("vlan_id"),
-                    dst_location=dst_location,
-                )
-            except Exception:
+                if confirm_install:
+                    install_result = self._install_path(
+                        new_path,
+                        src_mac,
+                        dst_mac,
+                        flow.get("vlan_id"),
+                        dst_location=dst_loc,
+                        confirm_install=True,
+                    )
+
+                    installed = (
+                        isinstance(install_result, dict)
+                        and bool(install_result.get("success"))
+                    )
+                else:
+                    # Preserve the legacy signature for existing callers.
+                    installed = bool(self._install_path(
+                        new_path,
+                        src_mac,
+                        dst_mac,
+                        flow.get("vlan_id"),
+                        dst_location=dst_loc,
+                    ))
+
+                    install_result = {
+                        "success": installed,
+                        "status": (
+                            "sent_unconfirmed"
+                            if installed else "install_failed"
+                        ),
+                        "switch_results": [],
+                    }
+
+            except Exception as exc:
                 self.logger.exception(
                     "SELF-HEALING: Failed to install flow=%s",
                     flow_id
                 )
                 installed = False
+                install_result = {
+                    "success": False,
+                    "status": "exception",
+                    "error": str(exc),
+                    "switch_results": [],
+                }
 
             if installed:
-                old_path = list(flow.get("path") or [])
                 self._record_path_history(
-                    flow_id, flow, old_path, list(new_path), "link_failure"
+                    flow_id, flow, old_path,
+                    new_path, "link_failure"
                 )
+
                 flow["path"] = list(new_path)
                 rerouted += 1
-                self.logger.info(
-                    "SELF-HEALING: flow=%s old_path=%s new_path=%s",
-                    flow_id,
-                    old_path,
-                    new_path
+
+                add_result(
+                    flow_id, flow, old_path,
+                    "confirmed" if confirm_install else "sent_unconfirmed",
+                    new_path=new_path,
+                    install_success=True,
+                    install_status=install_result.get("status"),
+                    confirmed_switches=install_result.get(
+                        "confirmed_switches", []
+                    ),
+                    failed_switches=install_result.get(
+                        "failed_switches", []
+                    ),
+                    switch_results=install_result.get(
+                        "switch_results", []
+                    ),
                 )
             else:
                 failed += 1
 
+                add_result(
+                    flow_id, flow, old_path,
+                    "install_not_confirmed",
+                    new_path=new_path,
+                    install_success=False,
+                    install_status=install_result.get("status"),
+                    confirmed_switches=install_result.get(
+                        "confirmed_switches", []
+                    ),
+                    failed_switches=install_result.get(
+                        "failed_switches", []
+                    ),
+                    switch_results=install_result.get(
+                        "switch_results", []
+                    ),
+                    error=install_result.get("error"),
+                )
+
         success = failed == 0
 
+        if failed:
+            status = "partial_failure"
+        elif rerouted and confirm_install:
+            status = "confirmed_recovery"
+        elif rerouted:
+            status = "install_sent_unconfirmed"
+        else:
+            status = "no_affected_flows"
+
         self.logger.warning(
-            "SELF-HEALING: completed rerouted=%d failed=%d",
-            rerouted,
-            failed
+            "SELF-HEALING: completed status=%s "
+            "rerouted=%d failed=%d skipped=%d",
+            status, rerouted, failed, skipped,
         )
 
+        # RECOVERY_RETURN_COMPAT_FINAL
+        if not confirm_install:
+            return {
+                "success": success,
+                "rerouted": rerouted,
+                "failed": failed,
+            }
         return {
             "success": success,
+            "status": status,
+            "active_flows": len(active_items),
+            "considered": considered,
+            "skipped": skipped,
             "rerouted": rerouted,
-            "failed": failed
+            "failed": failed,
+            "confirm_install": bool(confirm_install),
+            "failed_links": [
+                list(edge) for edge in normalized_links
+            ],
+            "flow_results": flow_results,
         }
 
     def _record_path_history(self, flow_id, flow, old_path, new_path, reason,
@@ -4032,24 +4463,42 @@ class TopologyMonitor(app_manager.RyuApp):
         """Append a JSON-safe path observation or route transition."""
         old_nodes = list(old_path or [])
         new_nodes = list(new_path or [])
+
         if not force and old_nodes == new_nodes:
             return
+
         if not new_nodes and not old_nodes:
             return
+
         self.path_history_sequence += 1
+
         entry = {
             "event_id": "path_%06d" % self.path_history_sequence,
             "timestamp": time.time(),
-            "source_ip": flow.get("src_ip") if isinstance(flow, dict) else None,
-            "destination_ip": flow.get("dst_ip") if isinstance(flow, dict) else None,
-            "vlan_id": flow.get("vlan_id") if isinstance(flow, dict) else None,
+            "flow_id": (
+                str(flow_id) if flow_id is not None else None
+            ),
+            "source_ip": (
+                flow.get("src_ip") if isinstance(flow, dict) else None
+            ),
+            "destination_ip": (
+                flow.get("dst_ip") if isinstance(flow, dict) else None
+            ),
+            "vlan_id": (
+                flow.get("vlan_id") if isinstance(flow, dict) else None
+            ),
             "old_path": old_nodes,
             "new_path": new_nodes,
             "reason": reason,
-            "path_status": flow.get("path_status", "active") if isinstance(flow, dict) else "active",
+            "path_status": (
+                flow.get("path_status", "active")
+                if isinstance(flow, dict) else "active"
+            ),
         }
+
         if topology_change is not None:
             entry["topology_change"] = topology_change
+
         self.path_history.append(entry)
         self.path_history[:] = self.path_history[-500:]
 

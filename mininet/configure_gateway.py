@@ -86,6 +86,8 @@ FORWARD_RULES = (
     "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.20 -s 10.10.40.36/32 -d 10.10.20.100/32 -p tcp --dport 2222 -j ACCEPT",
     "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.20 -s 10.10.40.37/32 -d 10.10.20.100/32 -p tcp --dport 2222 -j ACCEPT",
     # Retain the existing IT access to application HTTPS and Web/API services.
+    "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.20 -s 10.10.40.37/32 -d 10.10.20.100/32 -p udp --dport 53 -j ACCEPT",
+    "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.20 -s 10.10.40.37/32 -d 10.10.20.100/32 -p tcp --dport 53 -j ACCEPT",
     "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.20 -p tcp -m multiport --dports 443,5000 -j ACCEPT",
     "iptables -A FORWARD -i gw-eth0.40 -o gw-eth0.10 -p tcp --dport 5000 -j ACCEPT",
     # Server-side IoT polling: only the sensor HTTP port is allowed from
