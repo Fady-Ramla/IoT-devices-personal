@@ -37,6 +37,7 @@ def test_ssh_openflow_counter_delta_marks_hosts_and_switch():
             "HTTP_ACTIVITY_PORTS": frozenset({80, 443, 5000, 8080, 8081}),
             "SSH_ACTIVITY_PORT": 22,
             "SSH_ACTIVITY_PORTS": frozenset({22, 2222}),
+            "SERVICE_ACTIVITY_PORTS": frozenset({53, 22, 2222, 80, 443, 5000, 8080, 8081}),
             "time": SimpleNamespace(time=lambda: 300.0),
         },
     )
@@ -48,6 +49,7 @@ def test_ssh_openflow_counter_delta_marks_hosts_and_switch():
         host_traffic_last_seen = {}
         web_traffic_last_seen = {}
         ssh_traffic_last_seen = {}
+        service_traffic_last_seen = {}
         active_flows = {
             "flow": {
                 "src_ip": "10.10.40.36", "dst_ip": "10.10.20.4",
@@ -494,7 +496,10 @@ def test_gateway_ssh_allowlist_is_exact_and_preserves_other_it_services():
         and any(isinstance(target, ast.Name) and target.id == "FORWARD_RULES"
                 for target in node.targets)
     )
-    rules = ast.literal_eval(assignment.value)
+    # FORWARD_RULES includes a starred, generated Tailscale rule tuple. The
+    # static SSH and service allowlist assertions below only need literal rules.
+    rules = [ast.literal_eval(item) for item in assignment.value.elts
+             if not isinstance(item, ast.Starred)]
     ssh_rules = [rule for rule in rules if "--dport 2222" in rule]
     actual_pairs = set()
     for rule in ssh_rules:
