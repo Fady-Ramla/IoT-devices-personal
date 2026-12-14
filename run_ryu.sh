@@ -73,6 +73,16 @@ for key in (
     env.setdefault(key, "0")
 
 # Do not allow inherited shell settings to silently enable enforcement.
+configured_keys = set()
+for raw_line in env_file.read_text().splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[7:].lstrip()
+    if "=" in line:
+        configured_keys.add(line.split("=", 1)[0].strip())
+
 for key in (
     "SHADOW_API_LIVE",
     "SHADOW_API_CONTINUOUS",
@@ -80,11 +90,7 @@ for key in (
     "SHADOW_AUTO_UNBLOCK",
     "SHADOW_ENFORCEMENT_ALL_ACCESS",
 ):
-    if key not in {
-        line.split("=", 1)[0].strip().removeprefix("export ").strip()
-        for line in env_file.read_text().splitlines()
-        if "=" in line and not line.lstrip().startswith("#")
-    }:
+    if key not in configured_keys:
         env[key] = "0"
 
 ryu = shutil.which("ryu-manager")
