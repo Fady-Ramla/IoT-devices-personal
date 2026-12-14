@@ -43,6 +43,12 @@ for number, raw in enumerate(env_file.read_text().splitlines(), 1):
 
     env[key] = value
 
+# The one-command E2E demo must never send telemetry to a production AI URL.
+# Its explicit opt-in routes controller flow JSON to the loopback-only mock.
+if env.get("SECUREIOT_E2E_DEMO") == "1":
+    env["SECUREIOT_AI_API_URL"] = "http://127.0.0.1:5001/predict"
+    env["SECUREIOT_AI_API_KEY"] = ""
+
 # Compatibility with the existing .env variable names.
 env["SHADOW_API_URL"] = (
     env.get("SHADOW_API_URL") or env.get("SHADOW_VERDICT_URL", "")

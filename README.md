@@ -92,3 +92,7 @@ mininet> sh ovs-ofctl -O OpenFlow13 dump-flows s1 | grep priority=50000
 The interactive 38-host demo can run the real Flask Web/API on `h2:5000`, persist simulator readings in a shared SQLite database, and expose authenticated reads through the Ryu runtime API on loopback port `8080`. It is separate from the dataset batch collector. The Network API requires a bearer token on operational routes and uses exact-origin opt-in CORS; never expose it through a public tunnel without authentication.
 
 See [the end-to-end integration guide](docs/SECUREIOT_NETWORK_API_INTEGRATION_GUIDE.md) for startup steps and security requirements. In the Mininet CLI, run `iot_test` to send a probe from `h5` through `h2` and verify it via Ryu. Run `python3 -m unittest -v tests/test_iot_telemetry_store.py tests/test_iot_simulator_auth.py tests/test_topology_inventory.py` for the storage tests and `API_TOKEN=... BASE_URL=... ./test_network_api.sh` for the read-only API contract checks.
+
+## One-command end-to-end demo
+
+For the isolated 38-host Mininet/Ryu demo, see [`docs/SECUREIOT_E2E_DEMO_AR.md`](docs/SECUREIOT_E2E_DEMO_AR.md). Once the VM tokens and runtime dependencies are configured, run `python3 mininet/run_e2e_demo.py`; the runner records actual endpoint JSON and cleans up temporary device/link actions.

@@ -1088,6 +1088,10 @@ def run():
             start_project_web_api(net)
             start_project_https(net)
             run_batch_plan(net, batch_path)
+        elif os.getenv("SECUREIOT_E2E_DEMO", "0") == "1":
+            os.environ["SECUREIOT_E2E_SSH_PASSWORD"] = SSH_DEMO_PASSWORD
+            from e2e_demo_runner import run_demo
+            run_demo(net)
         else:
             AttackCLI(net)
     finally:
