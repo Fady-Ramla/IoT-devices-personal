@@ -85,8 +85,32 @@ def emit(report, name, method, path, status, data, error=None, allowed=(200, 202
 
 def api_get(report, path, name=None, allowed=(200, 202)):
     status, data, error = request_json("GET", path)
-    emit(report, name or "GET " + path, "GET", path, status, data, error, allowed)
+    emit(report, name or "GET " + path, "GET", path, status, data, error=error, allowed=allowed)
     return status, data
+
+
+def run_host_command(net, report, source_host, name, command, expected=True):
+    host = net.get(source_host)
+    output = host.cmd(command).strip()
+    if "ping " in command:
+        ok = ("0% packet loss" in output or " 0% packet loss" in output) if expected else "100% packet loss" in output
+    elif "rc=" in command:
+        try:
+            rc = int(output.rsplit("rc=", 1)[1].split()[0])
+        except (ValueError, IndexError):
+            rc = 255
+        ok = (rc == 0) if expected else (rc not in (0, 127))
+    elif "curl " in command:
+        match = re.search(r"HTTP\s+(\d{3})", output)
+        code = int(match.group(1)) if match else 0
+        ok = (200 <= code < 300) if expected else not (200 <= code < 300)
+    else:
+        ok = bool(output) and not any(marker in output.lower() for marker in ("curl:", "connection refused", "timed out"))
+    item = {"name": name + " command", "source_host": source_host,
+            "command": command, "passed": ok, "output": output}
+    report["checks"].append(item)
+    print("\n[%s] %s: %s\n%s" % ("PASS" if ok else "FAIL", name, command, output), flush=True)
+    return ok, output
 
 
 def run_demo(net):
@@ -103,37 +127,18 @@ def run_demo(net):
     for path in GET_PATHS:
         api_get(report, path)
 
-    def host_command(name, command, expected=True):
-        host = net.get(name)
-        output = host.cmd(command).strip()
-        if "ping " in command:
-            ok = ("0% packet loss" in output or " 0% packet loss" in output) if expected else "100% packet loss" in output
-        elif "rc=" in output:
-            try:
-                rc = int(output.rsplit("rc=", 1)[1].split()[0])
-            except (ValueError, IndexError):
-                rc = 255
-            ok = (rc == 0) if expected else (rc not in (0, 127))
-        elif "curl " in command:
-            match = re.search(r"HTTP\s+(\d{3})", output)
-            code = int(match.group(1)) if match else 0
-            ok = (200 <= code < 300) if expected else not (200 <= code < 300)
-        else:
-            ok = bool(output) and not any(marker in output.lower() for marker in ("curl:", "connection refused", "timed out"))
-        item = {"name": name + " command", "command": command, "passed": ok, "output": output}
-        report["checks"].append(item)
-        print("\n[%s] %s: %s\n%s" % ("PASS" if ok else "FAIL", name, command, output), flush=True)
-        return ok, output
+    def host_command(source_host, name, command, expected=True):
+        return run_host_command(net, report, source_host, name, command, expected)
 
     # IoT pair and employee pair. Each produces bounded traffic, then sample the
     # corresponding hosts/flows/path while recent activity is still visible.
     h5, h16 = net.get("h5"), net.get("h16")
-    host_command("h5 -> h16", "ping -n -c 3 -W 2 %s" % h16.IP())
+    host_command("h5", "h5 -> h16", "ping -n -c 3 -W 2 %s" % h16.IP())
     api_get(report, "/topology/hosts")
     api_get(report, "/stats/flow/4")
     api_get(report, "/topology/paths?source=h5&destination=h16")
     api_get(report, "/topology/hosts/h16/path?source=h5")
-    host_command("h27 -> h28", "ping -n -c 3 -W 2 %s" % net.get("h28").IP())
+    host_command("h27", "h27 -> h28", "ping -n -c 3 -W 2 %s" % net.get("h28").IP())
     api_get(report, "/topology/hosts")
     api_get(report, "/stats/flow/5")
     api_get(report, "/stats/flow/6")
@@ -172,7 +177,7 @@ def run_demo(net):
     # VIP still answers via backup, then always unblock the backend.
     lb_backends_seen = []
     for index in range(1, 5):
-        ok, text = host_command("LB round-robin request %d" % index,
+        ok, text = host_command("h5", "LB round-robin request %d" % index,
             "curl --noproxy '*' -sS --connect-timeout 2 --max-time 5 -w '\nHTTP %{http_code}\n' http://10.10.20.100:5000/health")
         report["checks"][-1]["output"] = text
         response_body = text.rsplit("\nHTTP ", 1)[0]
@@ -201,6 +206,7 @@ def run_demo(net):
         if blocked:
             time.sleep(2)
             _, failover_text = host_command(
+                "h5",
                 "LB primary blocked; backup should answer",
                 "curl --noproxy '*' -sS --connect-timeout 3 --max-time 6 -w '\nHTTP %{http_code}\n' http://10.10.20.100:5000/health")
             failover_body = failover_text.rsplit("\nHTTP ", 1)[0]
@@ -241,7 +247,7 @@ def run_demo(net):
             time.sleep(2)
             api_get(report, "/runtime/topology")
             api_get(report, "/network/events?limit=100")
-            host_command("VIP after h38 block (Ryu takeover)",
+            host_command("h5", "VIP after h38 block (Ryu takeover)",
                 "curl --noproxy '*' -sS --connect-timeout 3 --max-time 6 -w '\nHTTP %{http_code}\n' http://10.10.20.100:5000/health")
             api_get(report, "/network/load-balancer/status")
     finally:
@@ -256,15 +262,15 @@ def run_demo(net):
 
     # SSH firewall policy: h21 must not reach VIP:2222; h36 and h37 must reach
     # the TCP listener. This is a network ACL check, not a password-auth claim.
-    host_command("h21 SSH VIP must be denied", "nc -z -w 2 10.10.20.100 2222 >/dev/null 2>&1; echo rc=$?", expected=False)
+    host_command("h21", "h21 SSH VIP must be denied", "nc -z -w 2 10.10.20.100 2222 >/dev/null 2>&1; echo rc=$?", expected=False)
     for host_id in ("h36", "h37"):
-        ok, out = host_command(host_id + " SSH VIP TCP access", "nc -z -w 3 10.10.20.100 2222 >/dev/null 2>&1; echo rc=$?", expected=False)
+        ok, out = host_command(host_id, host_id + " SSH VIP TCP access", "nc -z -w 3 10.10.20.100 2222 >/dev/null 2>&1; echo rc=$?")
         report["checks"][-1]["expected_tcp_open"] = "rc=0" in out
         report["checks"][-1]["passed"] = "rc=0" in out
     # The management VLAN may reach the SSH VIP over TCP, but ICMP to that
     # service endpoint is intentionally not allowed by the lab policy.
     for host_id in ("h36", "h37"):
-        host_command(host_id + " ping to SSH VIP must be denied",
+        host_command(host_id, host_id + " ping to SSH VIP must be denied",
                      "ping -n -c 2 -W 1 10.10.20.100", expected=False)
     # Complete an actual SSH login when the local sshpass utility is installed.
     # The password is passed only in the child environment, never in argv/output.
@@ -311,7 +317,7 @@ def run_demo(net):
         emit(report, "Isolate lab link s2-s3", "POST", "/network/link/isolate", status, data, error)
         if isolated:
             time.sleep(2)
-            host_command("employee ping during reroute", "ping -n -c 3 -W 2 %s" % net.get("h28").IP())
+            host_command("h27", "employee ping during reroute", "ping -n -c 3 -W 2 %s" % net.get("h28").IP())
             api_get(report, "/topology/links")
             api_get(report, "/controller/clff")
             api_get(report, "/controller/resilience")

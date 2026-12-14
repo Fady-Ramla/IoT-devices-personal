@@ -58,6 +58,40 @@ class E2EDemoRunnerTests(unittest.TestCase):
         self.assertEqual((status, payload, error), (200, {"ok": True}, None))
         self.assertEqual(CaptureHandler.received[0], ("GET", "Bearer read-token", None))
 
+    def test_api_get_handles_status_payload_and_error_tuple(self):
+        report = {"checks": []}
+        status, payload = demo.api_get(report, "/runtime/health")
+        self.assertEqual((status, payload), (200, {"ok": True}))
+        self.assertTrue(report["checks"][0]["passed"])
+        self.assertIsNone(report["checks"][0]["error"])
+
+    def test_host_command_uses_source_host_not_display_label(self):
+        class Host:
+            def cmd(self, command):
+                self.command = command
+                return "3 packets transmitted, 3 received, 0% packet loss"
+
+        class Net:
+            def __init__(self):
+                self.host = Host()
+                self.requested = []
+
+            def get(self, host_id):
+                self.requested.append(host_id)
+                return self.host
+
+        net = Net()
+        report = {"checks": []}
+        passed, output = demo.run_host_command(
+            net, report, "h5", "h5 -> h16", "ping -n -c 3 10.10.10.16"
+        )
+        self.assertTrue(passed)
+        self.assertIn("0% packet loss", output)
+        self.assertEqual(net.requested, ["h5"])
+        self.assertEqual(net.host.command, "ping -n -c 3 10.10.10.16")
+        self.assertEqual(report["checks"][0]["source_host"], "h5")
+        self.assertEqual(report["checks"][0]["name"], "h5 -> h16 command")
+
     def test_control_post_uses_control_header_and_json_body(self):
         demo.CONTROL_TOKEN = "control-token"
         body = {"action": "BLOCK_DEVICE", "mac": "02:00:00:00:00:01"}
