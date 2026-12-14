@@ -83,6 +83,10 @@ class ContractReadOnlyGatewayTests(unittest.TestCase):
         status, _, headers = self.request("OPTIONS", "/runtime/health")
         self.assertEqual(status, 204)
         self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(
+            headers["Access-Control-Allow-Headers"],
+            "Accept, Content-Type, ngrok-skip-browser-warning",
+        )
         bad_status, _, _ = self.request("OPTIONS", "/dashboard/snapshot")
         self.assertEqual(bad_status, 404)
 

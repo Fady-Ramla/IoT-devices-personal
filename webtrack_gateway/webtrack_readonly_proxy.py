@@ -100,7 +100,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Accept, Content-Type")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Accept, Content-Type, ngrok-skip-browser-warning",
+        )
         self.send_header("Vary", "Origin")
         self.end_headers()
         if body:
