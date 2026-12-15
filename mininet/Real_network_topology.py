@@ -4,8 +4,8 @@
 This file is the Mininet implementation of
 SECUREIOT_TARGET_DESIGN_38HOSTS_FINAL.md.
 
-Run Ryu first with EXPECTED_SWITCHES=6 and EXPECTED_PHYSICAL_LINKS=11.
-The topology creates a Linux gateway node with five zone interfaces and
+Run Ryu first with EXPECTED_SWITCHES=6 and EXPECTED_PHYSICAL_LINKS=12.
+The topology creates a Linux gateway node with one 802.1Q trunk and
 installs a conservative inter-zone iptables policy. VLAN access/trunk
 programming is kept explicit in configure_ovs_zones so it can be audited
 against the VLAN-aware Ryu forwarding implementation before production tests.
@@ -18,8 +18,10 @@ import csv
 import json
 import math
 import re
+import secrets
 import shlex
 import uuid
+import urllib.parse
 import urllib.request
 from types import SimpleNamespace
 from attack_manager import (
@@ -35,8 +37,11 @@ from mininet.net import Mininet
 from mininet.node import OVSSwitch, RemoteController
 from mininet.topo import Topo
 
-from configure_gateway import configure_gateway
-from vlan_config_38host import HOSTS, INTER_SWITCH_LINKS, NETWORKS, host_cidr, gateway_for
+from configure_gateway import cleanup_wan, configure_gateway, configure_wan
+from packet_mirror_lifecycle import start_packet_mirror, stop_packet_mirror
+from vlan_config_38host import (
+    HOSTS, INTER_SWITCH_LINKS, NETWORKS, SWITCH_NAMES, host_cidr, gateway_for,
+)
 
 
 RYU_IP = os.getenv("RYU_IP", "127.0.0.1")
@@ -46,12 +51,15 @@ VLAN_PORT_MAP_FILE = os.getenv(
     "SECUREIOT_VLAN_PORT_MAP",
     os.path.join(PROJECT_ROOT, "New_Datasets", "config", "vlan_port_map.json"),
 )
+LIVE_IOT_INGEST_TOKEN = ""
+SSH_DEMO_USERNAME = os.getenv("SECUREIOT_SSH_USERNAME", "secureiot")
+SSH_DEMO_PASSWORD = os.getenv("SECUREIOT_SSH_PASSWORD", "N3twork-Lab!2026")
 
 
 class SecureIoT38Topo(Topo):
     def build(self):
         switches = {name: self.addSwitch(name, cls=OVSSwitch)
-                    for name in ("s1", "s2", "s3", "s4", "s5", "s6")}
+                    for name in SWITCH_NAMES}
         gateway = self.addHost("gw", ip=None)
 
         for host_id, spec in HOSTS.items():
@@ -62,10 +70,8 @@ class SecureIoT38Topo(Topo):
             )
             self.addLink(host, switches[spec["switch"]])
 
-        # Five routed zone interfaces. Interface order is stable because these
-        # links are created in this order: IoT, services, DNS, management, employees.
-        for zone_switch in ("s3", "s2", "s2", "s6", "s5"):
-            self.addLink(gateway, switches[zone_switch])
+        # One tagged trunk carries all five VLANs to Linux VLAN subinterfaces.
+        self.addLink(gateway, switches["s3"])
 
         for left, right in INTER_SWITCH_LINKS:
             self.addLink(switches[left], switches[right])
@@ -129,34 +135,28 @@ def _write_vlan_port_map(net):
     allowed_vlans = sorted(int(vlan_id) for vlan_id in NETWORKS)
     records = []
 
-    def add_record(switch, node, kind, vlan_id=None, role="endpoint", node_intf_name=None):
+    def add_record(switch, node, kind, vlan_id=None, role="endpoint",
+                   node_intf_name=None, host_id=None):
         record = {
             "dpid": _switch_dpid(switch),
             "switch": switch.name,
             "port_no": _switch_port_for_node(switch, node, node_intf_name),
             "kind": kind,
             "role": role,
+            "host_id": host_id,
             "vlan_id": int(vlan_id) if vlan_id is not None else None,
             "allowed_vlans": allowed_vlans if kind == "trunk" else [],
         }
         records.append(record)
 
     for host_id, spec in HOSTS.items():
-        add_record(net.get(spec["switch"]), net.get(host_id), "access", spec["vlan"])
+        add_record(net.get(spec["switch"]), net.get(host_id), "access",
+                   spec["vlan"], host_id=host_id)
 
-    gateway_zones = (
-        ("gw-eth0", "s3", 10),
-        ("gw-eth1", "s2", 20),
-        ("gw-eth2", "s2", 30),
-        ("gw-eth3", "s6", 40),
-        ("gw-eth4", "s5", 50),
-    )
     gateway = net.get("gw")
-    for gateway_intf, switch_name, vlan_id in gateway_zones:
-        switch = net.get(switch_name)
-        add_record(
-            switch, gateway, "access", vlan_id,
-            role="gateway", node_intf_name=gateway_intf)
+    add_record(
+        net.get("s3"), gateway, "trunk", role="gateway",
+        node_intf_name="gw-eth0")
 
     for left_name, right_name in INTER_SWITCH_LINKS:
         left, right = net.get(left_name), net.get(right_name)
@@ -168,18 +168,18 @@ def _write_vlan_port_map(net):
         raise RuntimeError("duplicate switch/port in VLAN map")
     access_count = sum(row["kind"] == "access" for row in records)
     trunk_count = sum(row["kind"] == "trunk" for row in records)
-    if (len(HOSTS) != 38 or access_count != 43 or trunk_count != 22
-            or len(records) != 65 or len(allowed_vlans) != 5):
+    if (len(HOSTS) != 38 or access_count != 38 or trunk_count != 25
+            or len(records) != 63 or len(allowed_vlans) != 5):
         raise RuntimeError(
             "unexpected VLAN map size: hosts=%d access=%d trunks=%d vlans=%d"
             % (len(HOSTS), access_count, trunk_count, len(allowed_vlans))
         )
 
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "topology_id": uuid.uuid4().hex,
         "expected_switches": 6,
-        "expected_inter_switch_links": 11,
+        "expected_inter_switch_links": 12,
         "host_count": len(HOSTS),
         "allowed_vlans": allowed_vlans,
         "networks": {str(key): value for key, value in NETWORKS.items()},
@@ -219,31 +219,20 @@ def configure_ovs_zones(net):
         if result.strip():
             info("[vlan] %s", result)
 
-    # Configure each gateway-facing link as an access port for its zone.
-    # The gateway uses one untagged Linux interface per VLAN, so these OVS
-    # ports must add/remove the VLAN tag at the switch boundary.
-    gateway_zones = (
-        ("gw-eth0", "s3", 10),  # IoT
-        ("gw-eth1", "s2", 20),  # Services
-        ("gw-eth2", "s2", 30),  # DNS
-        ("gw-eth3", "s6", 40),  # IT management
-        ("gw-eth4", "s5", 50),  # Employees
-    )
+    # Configure one Core-to-gateway 802.1Q trunk for all five VLANs.
+    trunk_vlans = ",".join(str(vlan) for vlan in sorted(NETWORKS))
     gateway = net.get("gw")
-    for gateway_intf_name, switch_name, vlan in gateway_zones:
-        switch = net.get(switch_name)
-        switch_intf = _switch_interface_for_node_interface(
-            switch, gateway, gateway_intf_name)
-        result = switch.cmd(
-            f"ovs-vsctl set Port {switch_intf.name} tag={vlan} trunks=[]"
-        )
-        if result.strip():
-            info("[vlan] %s", result)
+    core = net.get("s3")
+    core_intf = _switch_interface_for_node_interface(core, gateway, "gw-eth0")
+    result = core.cmd(
+        f"ovs-vsctl set Port {core_intf.name} tag=[] trunks={trunk_vlans}"
+    )
+    if result.strip():
+        info("[trunk] gateway %s", result)
 
     # Configure every inter-switch link as an 802.1Q trunk. Without this,
     # access VLANs remain local to a switch and same-VLAN hosts on different
     # switches cannot communicate.
-    trunk_vlans = ",".join(str(vlan) for vlan in sorted(NETWORKS))
     for left_name, right_name in INTER_SWITCH_LINKS:
         left = net.get(left_name)
         right = net.get(right_name)
@@ -268,30 +257,36 @@ def configure_ovs_zones(net):
 
 
 def start_iot_simulators(net):
-    """Start one synthetic telemetry process on each IoT host h5-h16."""
+    """Start one private HTTP sensor endpoint on each IoT host h5-h16."""
     project_dir = os.path.dirname(os.path.abspath(__file__))
     simulator = os.path.join(project_dir, "iot_device_simulator.py")
-    interval = float(os.getenv("IOT_TELEMETRY_INTERVAL", "10"))
-    target = os.getenv("IOT_TELEMETRY_SERVER", "10.10.20.2")
-    port = int(os.getenv("IOT_TELEMETRY_PORT", "5000"))
-
+    port = int(os.getenv("IOT_SENSOR_PORT", "8081"))
     for host_id in (f"h{i}" for i in range(5, 17)):
         spec = HOSTS[host_id]
         host = net.get(host_id)
         log_path = f"/tmp/secureiot-{host_id}-iot.log"
         command = (
             f"python3 {simulator} --device-id {host_id} --role {spec['role']} "
-            f"--server {target} --port {port} --interval {interval} "
-            f"> {log_path} 2>&1 &"
+            f"--serve --listen-port {port} > {log_path} 2>&1 &"
         )
         host.cmd(command)
-    info("*** IoT simulators started for h5-h16; target=%s:%s interval=%ss\n", target, port, interval)
+    for host_id in (f"h{i}" for i in range(5, 17)):
+        host = net.get(host_id)
+        ready = host.cmd(
+            "for i in $(seq 1 20); do "
+            "curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:%s/health "
+            ">/dev/null 2>&1 && echo READY && break; sleep 0.1; done" % port
+        )
+        if "READY" not in ready:
+            raise RuntimeError("IoT sensor did not become ready: %s" % host_id)
+    info("*** IoT sensor endpoints started for h5-h16 on private TCP/%s\n", port)
     info("*** Per-device logs: /tmp/secureiot-h5-iot.log through /tmp/secureiot-h16-iot.log\n")
 
 
 def print_inventory():
     info("\n=== SecureIoT 38-host topology ===\n")
-    info("Switches: s1-s6 | inter-switch links: 11\n")
+    info("Switches: s1,s2,s3,s4,s5,s6 | inter-switch links: 12\n")
+    info("Gateway: one 802.1Q trunk to Core s3 carrying VLANs 10,20,30,40,50\n")
     info("VLAN 10 IoT:          10.10.10.0/24\n")
     info("VLAN 20 Services:     10.10.20.0/24\n")
     info("VLAN 30 DNS:          10.10.30.0/24\n")
@@ -299,32 +294,168 @@ def print_inventory():
     info("VLAN 50 Employees:    10.10.50.0/24\n")
     info("Primary: h1-h4 | IoT: h5-h16 | Backup: h17-h20\n")
     info("Employees: h21-h35 | IT Admin: h36-h37 | LB: h38\n")
-    info("Load balancer: h38:5000 -> h2/h18, h38:443 -> h3/h19\n")
+    info("Load balancers: h38:53/udp -> h1 primary/h17 standby, h38:5000 -> h2/h18, h38:443 -> h3 primary/h19 standby, h38:2222 -> h4 primary/h20 standby\n")
     info("\nUseful checks: pingall, net, links, nodes, gw iptables -L -n -v\n\n")
 
 
-def start_demo_services(net):
-    """Start HTTP backends and TCP load-balancer listeners for local tests."""
+def start_live_iot_web_api(net, ingest_token):
+    """Start the real Flask Web/API on h2 with shared persistent IoT storage."""
+    host = net.get("h2")
+    project_dir = os.path.dirname(os.path.abspath(__file__))
+    server = os.path.join(project_dir, "servers", "web_api_server.py")
+    db_path = os.environ.get("SECUREIOT_IOT_DB", "/var/lib/secureiot/iot-telemetry.sqlite3")
+    poll_interval = os.environ.get("IOT_POLL_INTERVAL", "5")
+    sensor_port = os.environ.get("IOT_SENSOR_PORT", "8081")
+    get_url = os.environ.get("IOT_TELEMETRY_GET_URL", "")
+    get_token = os.environ.get("IOT_TELEMETRY_GET_TOKEN", "")
+    post_url = os.environ.get("IOT_TELEMETRY_POST_URL", "")
+    post_token = os.environ.get("IOT_TELEMETRY_POST_TOKEN", ingest_token)
+    host.cmd("pkill -f '[w]eb_api_server.py' >/dev/null 2>&1 || true")
+    host.cmd("sleep 0.3")
+    launch = (
+        "env SECUREIOT_IOT_DB=%s IOT_INGEST_TOKEN=%s IOT_POLLING_ENABLED=1 "
+        "IOT_POLL_INTERVAL=%s IOT_SENSOR_PORT=%s IOT_TELEMETRY_POST_URL=%s "
+        "IOT_TELEMETRY_POST_TOKEN=%s IOT_TELEMETRY_GET_URL=%s "
+        "IOT_TELEMETRY_GET_TOKEN=%s WEB_API_PORT=5000 python3 %s "
+        "> /tmp/web_api_h2_iot_live.log 2>&1 &"
+        % (shlex.quote(db_path), shlex.quote(ingest_token),
+           shlex.quote(poll_interval), shlex.quote(sensor_port), shlex.quote(post_url),
+           shlex.quote(post_token), shlex.quote(get_url), shlex.quote(get_token),
+           shlex.quote(server))
+    )
+    host.cmd(launch)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        response = host.cmd("curl -fsS --max-time 1 http://127.0.0.1:5000/health 2>/dev/null")
+        if '"healthy"' in response:
+            info("*** Live IoT Web/API ready on h2:5000; shared store=%s\n", db_path)
+            return
+        time.sleep(0.5)
+    tail = host.cmd("tail -n 20 /tmp/web_api_h2_iot_live.log 2>/dev/null")
+    raise RuntimeError("live IoT Web/API did not become healthy on h2:5000; " + tail.strip())
+
+
+def start_ssh_backends(net):
+    """Ensure h4/h20 accept TCP/2222 with the configurable demo account."""
+    if (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", SSH_DEMO_USERNAME)
+            or not SSH_DEMO_PASSWORD
+            or "\n" in SSH_DEMO_PASSWORD
+            or "\r" in SSH_DEMO_PASSWORD):
+        raise RuntimeError("invalid SECUREIOT_SSH_USERNAME/SECUREIOT_SSH_PASSWORD")
+    demo_credential = shlex.quote(
+        "%s:%s" % (SSH_DEMO_USERNAME, SSH_DEMO_PASSWORD)
+    )
+    for host_id in ("h4", "h20"):
+        host = net.get(host_id)
+        address = HOSTS[host_id]["ip"].split("/", 1)[0]
+        listening = host.cmd(
+            "ss -lntH '( sport = :2222 )' 2>/dev/null | grep -F "
+            + shlex.quote(address + ":2222") + " || true"
+        )
+        if not listening.strip():
+            binaries = host.cmd(
+                "test -x /usr/sbin/sshd && test -x /usr/bin/ssh-keygen "
+                "&& printf available"
+            )
+            if "available" not in binaries:
+                raise RuntimeError(
+                    "%s requires /usr/sbin/sshd and /usr/bin/ssh-keygen; "
+                    "install openssh-server on the Mininet VM and restart" % host_id
+                )
+            audit_log = "/run/secureiot/ssh/secureiot-sshd-%s.log" % host_id
+            launch = (
+                "mkdir -p /run/sshd && /usr/bin/ssh-keygen -A && "
+                "(id -u %s >/dev/null 2>&1 || "
+                "useradd -m -s /bin/bash %s) && "
+                "printf '%%s\\n' %s | chpasswd && "
+                "install -d -m 700 /run/secureiot/ssh && "
+                "touch %s && chmod 600 %s && umask 077; "
+                "( /usr/sbin/sshd -D -e -o ListenAddress=%s -o Port=2222 "
+                "-o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no "
+                "-o PermitRootLogin=no -o UsePAM=no "
+                "-o PidFile=/tmp/sshd-%s.pid 2>&1 | "
+                "while IFS= read -r line; do "
+                "printf '%%s %%s\\n' \"$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)\" "
+                "\"$line\" >> %s; done ) >/dev/null 2>&1 &"
+                % (shlex.quote(SSH_DEMO_USERNAME),
+                   shlex.quote(SSH_DEMO_USERNAME), demo_credential,
+                   audit_log, audit_log, address, host_id, audit_log)
+            )
+            host.cmd(launch)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            listening = host.cmd(
+                "ss -lntH '( sport = :2222 )' 2>/dev/null | grep -F "
+                + shlex.quote(address + ":2222") + " || true"
+            )
+            if listening.strip():
+                break
+            time.sleep(0.25)
+        if not listening.strip():
+            tail = host.cmd(
+                "tail -n 20 /run/secureiot/ssh/secureiot-sshd-%s.log 2>/dev/null" % host_id
+            )
+            raise RuntimeError("%s sshd did not listen on %s:2222; %s" %
+                               (host_id, address, tail.strip()))
+    info("*** SSH backends ready: h4:2222 primary, h20:2222 standby; demo user=%s.\n"
+         % SSH_DEMO_USERNAME)
+
+
+def start_demo_services(net, live_iot_api=False):
+    """Start local HTTP services plus separate Web/API and SSH frontends."""
+    global LIVE_IOT_INGEST_TOKEN
     project_dir = os.path.dirname(os.path.abspath(__file__))
     service_stub = os.path.join(project_dir, "service_stub.py")
     load_balancer = os.path.join(project_dir, "load_balancer.py")
-
-    for host_id, port, name in (
-        ("h2", 5000, "primary-web-api"),
-        ("h18", 5000, "backup-web-api"),
-    ):
+    start_ssh_backends(net)
+    if live_iot_api:
+        LIVE_IOT_INGEST_TOKEN = secrets.token_urlsafe(32)
+        start_live_iot_web_api(net, LIVE_IOT_INGEST_TOKEN)
+        stub_backends = (("h18", 5000, "backup-web-api"),)
+    else:
+        stub_backends = (("h2", 5000, "primary-web-api"),
+                         ("h18", 5000, "backup-web-api"))
+    for host_id, port, name in stub_backends:
         net.get(host_id).cmd(
             f"python3 {service_stub} --host 0.0.0.0 --port {port} --name {name} "
             f"> /tmp/{name}.log 2>&1 &"
         )
-
     lb = net.get("h38")
+    lb.cmd("pkill -f '[l]oad_balancer.py.*--listen-port 2222' >/dev/null 2>&1 || true")
+    stop_deadline = time.monotonic() + 2
+    listening = "still listening"
+    while time.monotonic() < stop_deadline and listening.strip():
+        listening = lb.cmd("ss -lntH '( sport = :2222 )' 2>/dev/null || true")
+        if listening.strip():
+            time.sleep(0.1)
+    if listening.strip():
+        raise RuntimeError("Could not stop existing SSH load balancer on h38:2222")
     lb.cmd(
-        f"python3 {load_balancer} --listen-port 5000 "
+        f"SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-http-stats.json "
+        f"python3 {load_balancer} --listen-host 10.10.20.100 --listen-port 5000 "
         "--backends 10.10.20.2:5000,10.10.20.8:5000 "
         "> /tmp/lb-5000.log 2>&1 &"
     )
-    info("*** Demo Web/API backends and h38:5000 load balancer started.\n")
+    lb.cmd(
+        f"SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-ssh-stats.json "
+        f"python3 {load_balancer} --listen-host 10.10.20.100 --listen-port 2222 "
+        "--backends 10.10.20.4:2222,10.10.20.20:2222 "
+        "--strategy primary-backup --idle-timeout 0 "
+        "> /tmp/lb-2222.log 2>&1 &"
+    )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        listening = lb.cmd(
+            "ss -lntH '( sport = :2222 )' 2>/dev/null | grep -F "
+            "'10.10.20.100:2222' || true"
+        )
+        if listening.strip():
+            break
+        time.sleep(0.25)
+    if not listening.strip():
+        tail = lb.cmd("tail -n 20 /tmp/lb-2222.log 2>/dev/null")
+        raise RuntimeError("SSH load balancer did not listen on h38:2222: " + tail.strip())
+    info("*** Demo Web/API LB on h38:5000 unchanged; SSH primary/backup LB on h38:2222 started.\n")
 
 
 def wait_for_controller_ready(timeout_sec=60):
@@ -419,15 +550,22 @@ def start_project_web_api(net):
     invalid_payload = '{"username":"invalid_probe","password":"invalid"}'
     auth_probe = (
         "set -a; . %s; set +a; "
-        "valid=$(curl -4 -sS --connect-timeout 1 --max-time 2 -o /dev/null "
-        "-w '%%{http_code}' -H 'Content-Type: application/json' "
-        "--data-binary \"%s\" %s) && "
-        "invalid=$(curl -4 -sS --connect-timeout 1 --max-time 2 -o /dev/null "
-        "-w '%%{http_code}' -H 'Content-Type: application/json' "
-        "--data-binary %s %s) && "
+        "valid=$(printf '{\"username\":\"%%s\",\"password\":\"%%s\"}' "
+        "\"$ADMIN_USERNAME\" \"$TRUSTFLOW_DEMO_PASSWORD\" | "
+        "curl -4 -sS --connect-timeout 2 --max-time 4 "
+        "-o /dev/null -w '%%{http_code}' "
+        "-H 'Content-Type: application/json' --data-binary @- %s); "
+        "invalid=$(curl -4 -sS --connect-timeout 2 --max-time 4 "
+        "-o /dev/null -w '%%{http_code}' "
+        "-H 'Content-Type: application/json' "
+        "--data-binary '{\"username\":\"invalid_probe\",\"password\":\"invalid\"}' %s); "
+        "printf 'AUTH_CODES valid=%%s invalid=%%s\\n' \"$valid\" \"$invalid\"; "
         "test \"$valid\" = 200 && test \"$invalid\" = 401 && echo AUTH_READY"
-        % (shlex.quote(auth_env), valid_payload, shlex.quote(valid_url),
-           shlex.quote(invalid_payload), shlex.quote(valid_url))
+        % (
+            shlex.quote(auth_env),
+            shlex.quote(valid_url),
+            shlex.quote(valid_url),
+        )
     )
     probe_result = host.cmd(auth_probe)
     if "AUTH_READY" not in probe_result:
@@ -441,46 +579,135 @@ def start_project_web_api(net):
 
 
 def start_project_https(net):
-    """Start and verify the real HTTPS server on h3:443 with a lab-local cert."""
-    server_host = net.get("h3")
-    client_host = net.get("h5")
+    """Start h3/h19 HTTPS backends and the h38:443 TCP failover frontend."""
     project_dir = os.path.dirname(os.path.abspath(__file__))
     server = os.path.join(project_dir, "servers", "https_server.py")
-    cert_dir = "/tmp/https_server"
-    cert = cert_dir + "/cert.pem"
-    key = cert_dir + "/key.pem"
-    make_cert = server_host.cmd(
-        "mkdir -p %s && openssl req -x509 -nodes -days 2 -newkey rsa:2048 "
-        "-subj '/CN=10.10.20.3' -keyout %s -out %s "
-        ">/tmp/https_cert.log 2>&1 && test -s %s && test -s %s && echo CERT_READY"
-        % (shlex.quote(cert_dir), shlex.quote(key), shlex.quote(cert),
-           shlex.quote(key), shlex.quote(cert))
-    )
-    if "CERT_READY" not in make_cert:
-        raise RuntimeError("could not prepare lab HTTPS certificate: " + make_cert.strip())
+    lb = os.path.join(project_dir, "load_balancer.py")
+    backends = (("h3", "10.10.20.3", "https_h3"),
+                ("h19", "10.10.20.19", "https_h19"))
+    for host_id, address, label in backends:
+        host = net.get(host_id)
+        cert_dir = "/tmp/%s" % label
+        cert = cert_dir + "/cert.pem"
+        key = cert_dir + "/key.pem"
+        make_cert = host.cmd(
+            "mkdir -p %s && openssl req -x509 -nodes -days 2 -newkey rsa:2048 "
+            "-subj '/CN=%s' -keyout %s -out %s "
+            ">/tmp/%s_cert.log 2>&1 && test -s %s && test -s %s && echo CERT_READY"
+            % (shlex.quote(cert_dir), address, shlex.quote(key), shlex.quote(cert),
+               label, shlex.quote(key), shlex.quote(cert))
+        )
+        if "CERT_READY" not in make_cert:
+            raise RuntimeError("could not prepare HTTPS certificate for %s: %s" %
+                               (host_id, make_cert.strip()))
+        web_root = "/tmp/%s-web" % label
+        host.cmd(
+            "mkdir -p %s && printf 'SecureIoT HTTPS backend: %s\\n' > %s/index.html; "
+            "env HTTPS_SERVER_IP=%s HTTPS_SERVER_PORT=443 HTTPS_CERT_FILE=%s "
+            "HTTPS_KEY_FILE=%s HTTPS_WEB_ROOT=%s HTTPS_BACKEND_NAME=%s "
+            "nohup python3 -u %s > /tmp/%s.log 2>&1 </dev/null &"
+            % (shlex.quote(web_root), label, shlex.quote(web_root), address,
+               shlex.quote(cert), shlex.quote(key), shlex.quote(web_root),
+               shlex.quote(label), shlex.quote(server), label)
+        )
 
-    server_host.cmd(
-        "env HTTPS_SERVER_IP=10.10.20.3 HTTPS_SERVER_PORT=443 "
-        "HTTPS_CERT_FILE=%s HTTPS_KEY_FILE=%s python3 %s "
-        "> /tmp/https_h3.log 2>&1 &"
-        % (shlex.quote(cert), shlex.quote(key), shlex.quote(server))
+    for host_id, address, label in backends:
+        host = net.get(host_id)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            listening = host.cmd(
+                "ss -lntH '( sport = :443 )' 2>/dev/null | grep -F %s || true"
+                % shlex.quote("%s:443" % address)
+            )
+            if listening.strip():
+                break
+            time.sleep(0.25)
+        else:
+            log = host.cmd("tail -n 20 /tmp/%s.log 2>/dev/null" % label)
+            raise RuntimeError(
+                "HTTPS backend %s did not listen on %s:443: %s" %
+                (host_id, address, log.strip())
+            )
+
+    lb_host = net.get("h38")
+    lb_host.cmd("pkill -f '[l]oad_balancer.py --listen-port 443' >/dev/null 2>&1 || true")
+    lb_host.cmd(
+        "SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-https-stats.json "
+        "python3 %s --listen-host 10.10.20.100 --listen-port 443 "
+        "--backends 10.10.20.3:443,10.10.20.19:443 "
+        "--strategy primary-backup --idle-timeout 0 > /tmp/lb-443.log 2>&1 &"
+        % shlex.quote(lb)
     )
     deadline = time.monotonic() + 20
-    last_response = ""
     while time.monotonic() < deadline:
-        last_response = client_host.cmd(
-            "curl -4 -k -sS --connect-timeout 1 --max-time 2 "
-            "-o /dev/null -w '%{http_code}' https://10.10.20.3/ 2>/dev/null"
-        ).strip()
-        if last_response == "200":
-            info("*** Project HTTPS ready on h3:443; reachable from h5.\n")
+        listening = lb_host.cmd(
+            "ss -lntH '( sport = :443 )' 2>/dev/null | grep -F "
+            "'10.10.20.100:443' || true"
+        )
+        if listening.strip():
+            info("*** HTTPS backends ready: h3:443 primary, h19:443 backup; h38:443 frontend.\n")
             return
-        time.sleep(0.5)
-    tail = server_host.cmd("tail -n 20 /tmp/https_h3.log /tmp/https_cert.log 2>/dev/null")
-    raise RuntimeError(
-        "project HTTPS did not become healthy from h5 (last HTTP status=%r): %s"
-        % (last_response, tail.strip())
+        time.sleep(0.25)
+    tail = lb_host.cmd("tail -n 20 /tmp/lb-443.log 2>/dev/null")
+    raise RuntimeError("HTTPS load balancer did not listen on h38:443: " + tail.strip())
+
+
+def start_project_dns(net):
+    """Start h1/h17 DNS backends and the h38:53 UDP failover frontend."""
+    project_dir = os.path.dirname(os.path.abspath(__file__))
+    server = os.path.join(project_dir, "servers", "dns_server.py")
+    lb = os.path.join(project_dir, "dns_load_balancer.py")
+    for host_id, address, label in (("h1", "10.10.30.2", "dns_h1"),
+                                    ("h17", "10.10.30.17", "dns_h17")):
+        host = net.get(host_id)
+        host.cmd(
+            "env DNS_SERVER_IP=%s DNS_PORT=53 DNS_INTERNAL_NAME=https.lab "
+            "DNS_INTERNAL_IP=10.10.20.100 DNS_UPSTREAMS=1.1.1.1,8.8.8.8 "
+            "nohup python3 -u %s > /tmp/%s.log 2>&1 </dev/null &"
+            % (address, shlex.quote(server), label)
+        )
+
+    for host_id, address, label in (("h1", "10.10.30.2", "dns_h1"),
+                                    ("h17", "10.10.30.17", "dns_h17")):
+        host = net.get(host_id)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            listening = host.cmd(
+                "ss -lunH '( sport = :53 )' 2>/dev/null | grep -F %s || true"
+                % shlex.quote("%s:53" % address)
+            )
+            if listening.strip():
+                break
+            time.sleep(0.25)
+        else:
+            log = host.cmd("tail -n 20 /tmp/%s.log 2>/dev/null" % label)
+            raise RuntimeError(
+                "DNS backend %s did not listen on %s:53: %s" %
+                (host_id, address, log.strip())
+            )
+
+    lb_host = net.get("h38")
+    lb_host.cmd("pkill -f '[d]ns_load_balancer.py' >/dev/null 2>&1 || true")
+    lb_host.cmd(
+        "SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-dns-stats.json "
+        "python3 %s --listen-host 10.10.20.100 --listen-port 53 "
+        "--health-timeout 1.0 --forward-timeout 3.0 "
+        "--backends 10.10.30.2:53,10.10.30.17:53 "
+        "> /tmp/lb-53.log 2>&1 &"
+        % shlex.quote(lb)
     )
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        listening = lb_host.cmd(
+            "ss -lunH '( sport = :53 )' 2>/dev/null | grep -F "
+            "'10.10.20.100:53' || true"
+        )
+        if listening.strip():
+            info("*** DNS backends ready: h1:53 primary, h17:53 backup; h38:53 frontend.\n")
+            return
+        time.sleep(0.25)
+    tail = lb_host.cmd("tail -n 20 /tmp/lb-53.log 2>/dev/null")
+    raise RuntimeError("DNS load balancer did not listen on h38:53: " + tail.strip())
 
 
 def service_name_for_target(target_name, attack_type, dst_port):
@@ -574,7 +801,7 @@ def build_attack_spec(attack_type, dst_ip, parameters):
         url = shlex.quote('http://' + dst_ip + ':5000' + endpoint)
         request = (
             "status=$(curl -4 -sS --connect-timeout 1 --max-time 2 -o /dev/null "
-            "-w '%{http_code}' --http1.1 -X POST "
+            "-w '%%{http_code}' --http1.1 -X POST "
             "-H 'Content-Type: application/json' "
             "-d '{\"username\":\"attack_probe\",\"password\":\"invalid\"}' "
             + url + ") && test \"$status\" = 401"
@@ -596,7 +823,7 @@ def build_attack_spec(attack_type, dst_ip, parameters):
         raise ValueError('unknown attack type: ' + attack_type)
     return dict(command=command, dst_port=str(port), src_port='*', protocol='TCP',
                 service_name=service, rate_value=rate, duration_sec=duration,
-                accepted_returncodes=(0, 124), notes=json.dumps(notes, sort_keys=True))
+                accepted_returncodes=((0,) if attack_type == 'port_scan' else (0, 124)), notes=json.dumps(notes, sort_keys=True))
 
 
 class AttackCLI(CLI):
@@ -631,6 +858,50 @@ class AttackCLI(CLI):
         except Exception as exc:
             self._last_run_error = exc
             print('Run failed; no next run was started: %s' % exc)
+        return False
+
+    def do_iot_test(self, line):
+        """Send one h5 probe through h2 and verify it via the local Ryu API."""
+        token = os.environ.get("SECUREIOT_API_TOKEN", "")
+        ingest_token = LIVE_IOT_INGEST_TOKEN
+        if len(token) < 32 or len(ingest_token) < 32:
+            print("Start Ryu with SECUREIOT_API_TOKEN and Mininet with START_DEMO_SERVICES=1 START_IOT_SIMULATORS=1 first.")
+            return False
+        sequence = int(time.time() * 1000)
+        timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        payload = {
+            "device_id": "h5",
+            "device_role": "alarm_sensor",
+            "telemetry": {"api_e2e_probe": sequence, "timestamp": timestamp,
+                          "sequence": sequence, "simulation": True},
+        }
+        body = json.dumps(payload, separators=(",", ":"))
+        command = (
+            "curl -4 -sS --connect-timeout 2 --max-time 5 -o /tmp/secureiot-iot-test-response.json "
+            "-w 'HTTP=%%{http_code}' -H 'Content-Type: application/json' "
+            "-H %s --data-binary %s http://10.10.20.2:5000/api/iot/telemetry"
+            % (shlex.quote("Authorization: Bearer " + ingest_token), shlex.quote(body))
+        )
+        posted = self.mn.get("h5").cmd(command).strip()
+        if "HTTP=202" not in posted:
+            print("FAIL Mininet h5 -> h2 Web/API POST: %s" % posted)
+            return False
+        query = urllib.parse.urlencode({"device_id": "h5", "sensor_id": "api_e2e_probe", "limit": "10"})
+        request = urllib.request.Request(
+            "http://127.0.0.1:8080/api/iot/telemetry?" + query,
+            headers={"Authorization": "Bearer " + token},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                records = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            print("FAIL h2 store -> Ryu API GET: %s" % exc)
+            return False
+        if not any(row.get("sequence") == sequence and row.get("device_id") == "h5"
+                   for row in records if isinstance(row, dict)):
+            print("FAIL POST accepted but probe was not found in Ryu API response")
+            return False
+        print("PASS h5 -> h2:5000 -> shared SQLite -> Ryu API: sequence=%s" % sequence)
         return False
 
 
@@ -695,6 +966,10 @@ def run_normal_plan(net, specification, *, controller=None, manifest_path=None, 
         port, url, extra = 5000, 'http://%s:5000/login' % target_ip, ''
     elif service == 'https':
         port, url, extra = 443, 'https://%s/' % target_ip, '-k '
+    elif service == 'dns':
+        port, url, extra = 53, target_ip, ''
+    elif service == 'ssh':
+        port, url, extra = 22, target_ip, ''
     else:
         raise RuntimeError('unsupported normal service: ' + service)
     single_login_control = service in {
@@ -710,16 +985,26 @@ def run_normal_plan(net, specification, *, controller=None, manifest_path=None, 
         request = (
             'set -a; . %s; set +a; '
             'status=$(curl -4 -sS --connect-timeout 1 --max-time 2 -o /dev/null '
-            "-w '%%{http_code}' -H 'Content-Type: application/json' "
+            "-w '%%%{http_code}' -H 'Content-Type: application/json' "
             '--data-binary "%s" %s) && test "$status" = 200'
             % (shlex.quote(auth_env), payload, shlex.quote(url))
         )
     elif service == 'http_api_login_invalid_once':
         request = (
             'status=$(curl -4 -sS --connect-timeout 1 --max-time 2 -o /dev/null '
-            "-w '%%{http_code}' -H 'Content-Type: application/json' "
+            "-w '%%%{http_code}' -H 'Content-Type: application/json' "
             "--data-binary '{\"username\":\"normal_typo_probe\",\"password\":\"wrong\"}' "
             '%s) && test "$status" = 401' % shlex.quote(url)
+        )
+    elif service == 'dns':
+        request = (
+            'dig +time=1 +tries=1 @%s example.com >/dev/null 2>&1'
+            % shlex.quote(url)
+        )
+    elif service == 'ssh':
+        request = (
+            'nc -z -w 2 %s 22 >/dev/null 2>&1'
+            % shlex.quote(url)
         )
     else:
         request = ('curl -4 %s-sS --fail --connect-timeout 1 --max-time 2 '
@@ -731,7 +1016,7 @@ def run_normal_plan(net, specification, *, controller=None, manifest_path=None, 
     command = 'timeout --signal=TERM --kill-after=1s %ds sh -c %s' % (
         duration, shlex.quote(loop))
     return run_experiment(
-        client, command, run_type='normal', label='Normal',
+        client, command, run_type='normal', label='', attack_type='',
         target_host=target.name, target_ip=target_ip,
         service_name=service, protocol='TCP', dst_port=str(port), src_port='*',
         rate_value=rate, duration_sec=duration, experiment_category='normal_baseline',
@@ -757,13 +1042,20 @@ def run():
     info("*** Starting 38-host SecureIoT topology\n")
     clear_vlan_port_map()
     started = False
+    packet_mirror_active = False
     try:
         net.start()
         started = True
         time.sleep(5)
 
+        # Create the WAN interface before installing gateway rules that refer
+        # to wan-gw; only the Services VLAN is allowed to use this egress.
+        configure_wan(net.get("gw"))
         configure_gateway(net.get("gw"))
         configure_ovs_zones(net)
+        packet_mirror_active = start_packet_mirror(PROJECT_ROOT)
+        if packet_mirror_active:
+            info("*** SecureIoT packet mirrors and sender started automatically\n")
         batch_path = os.getenv("SECUREIOT_BATCH_PLAN", "").strip()
         if batch_path and os.getenv("START_DEMO_SERVICES", "0") == "1":
             raise RuntimeError(
@@ -773,23 +1065,45 @@ def run():
             raise RuntimeError(
                 "dataset batch cannot include background IoT simulators"
             )
-        if not batch_path and os.getenv("START_DEMO_SERVICES", "0") == "1":
-            start_demo_services(net)
         if not batch_path and os.getenv("START_IOT_SIMULATORS", "0") == "1":
             if os.getenv("START_DEMO_SERVICES", "0") != "1":
-                info("*** WARNING: IoT simulators need the demo Web/API service; set START_DEMO_SERVICES=1\n")
+                raise RuntimeError(
+                    "START_IOT_SIMULATORS=1 requires START_DEMO_SERVICES=1 "
+                    "because the live Web/API poller reads the private sensor endpoints"
+                )
             start_iot_simulators(net)
+        if not batch_path and os.getenv("START_DEMO_SERVICES", "0") == "1":
+            # Start sensors before the Web/API poller so its first cycle does
+            # not race the TCP/8081 listeners during topology startup.
+            wait_for_controller_ready(timeout_sec=90)
+            start_demo_services(
+                net,
+                live_iot_api=(os.getenv("START_IOT_SIMULATORS", "0") == "1"),
+            )
+            start_project_dns(net)
+            start_project_https(net)
         print_inventory()
         if batch_path:
             wait_for_controller_ready()
             start_project_web_api(net)
             start_project_https(net)
             run_batch_plan(net, batch_path)
+        elif os.getenv("SECUREIOT_E2E_DEMO", "0") == "1":
+            os.environ["SECUREIOT_E2E_SSH_PASSWORD"] = SSH_DEMO_PASSWORD
+            from e2e_demo_runner import run_demo
+            run_demo(net)
         else:
             AttackCLI(net)
     finally:
         info("*** Stopping topology\n")
+        if packet_mirror_active:
+            try:
+                stop_packet_mirror(PROJECT_ROOT)
+                info("*** SecureIoT packet sender stopped and mirrors removed\n")
+            except Exception as exc:
+                info("*** WARNING: packet mirror cleanup failed: %s\n", exc)
         clear_vlan_port_map()
+        cleanup_wan()
         if started:
             net.stop()
 

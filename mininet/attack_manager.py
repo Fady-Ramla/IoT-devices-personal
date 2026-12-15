@@ -43,6 +43,7 @@ MIN_RATE_PPS, MAX_RATE_PPS = 10, 200
 MIN_DURATION_SEC, MAX_DURATION_SEC = 5, 20
 MAX_NORMAL_DURATION_SEC = 45
 EXPECTED_SWITCHES = 6
+HOST_COMMAND_EXIT_GRACE_SEC = 10
 ATTACK_LABELS = {"syn_flood": "SYN_Flood", "port_scan": "Port_Scan",
                  "malicious_post": "Malicious_POST"}
 
@@ -104,10 +105,12 @@ def build_syn_command(dst_ip, dst_port, rate_pps, duration_sec):
 class LocalRunController:
     """Fixed literal loopback HTTP: no proxy, DNS, redirect or remote fallback."""
 
-    def __init__(self, action_path=None, status_path=None, request_timeout=10.0,
-                 drain_timeout=60.0, poll_interval=0.25):
+    def __init__(self, action_path=None, status_path=None, request_timeout=3.0,
+                 drain_timeout=None, poll_interval=0.25):
         self.action_path = action_path or os.environ.get("SECUREIOT_RUN_ACTION_PATH", "/dataset/run")
         self.status_path = status_path or os.environ.get("SECUREIOT_RUN_STATUS_PATH", "/dataset/run/status")
+        if drain_timeout is None:
+            drain_timeout = float(os.environ.get("SECUREIOT_RUN_DRAIN_TIMEOUT", "60"))
         for path in (self.action_path, self.status_path):
             if (not path.startswith("/") or path.startswith("//")
                     or any(char in path for char in "?#\r\n")
@@ -133,15 +136,13 @@ class LocalRunController:
             if len(raw) > 65536:
                 raise ControllerProtocolError("controller response exceeds 64 KiB")
             if not 200 <= response.status < 300:
-                detail = raw.decode("utf-8", errors="replace")[:500]
+                detail = raw.decode("utf-8", errors="replace").strip()
                 try:
-                    error_data = json.loads(detail)
-                    if isinstance(error_data, dict):
-                        detail = str(error_data.get("message", detail))
-                except ValueError:
+                    detail = json.loads(detail).get("message", detail)
+                except (TypeError, ValueError):
                     pass
-                raise ControllerProtocolError(
-                    "controller HTTP %s: %s" % (response.status, detail))
+                suffix = ": " + str(detail) if detail else ""
+                raise ControllerProtocolError("controller HTTP " + str(response.status) + suffix)
             if response.getheader("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                 raise ControllerProtocolError("controller response is not JSON")
             try:
@@ -236,7 +237,9 @@ def execute_host_command(host, command, run_id, generation, duration_sec):
     process = host.popen(["/bin/sh", "-c", command], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, start_new_session=True, env=env)
     try:
-        output, _ = process.communicate(timeout=duration_sec + 3.0)
+        output, _ = process.communicate(
+            timeout=duration_sec + HOST_COMMAND_EXIT_GRACE_SEC
+        )
     except BaseException:
         _terminate_process_group(process)
         raise
@@ -256,7 +259,8 @@ def run_experiment(host, command, *, run_type, label="", attack_type="",
 
     Any failure is persisted as failed and raised, so a batch cannot continue.
     An in-flight latch survives SIGKILL/reboots and blocks later runs unless
-    this SAME identity is positively confirmed drained. Recovery is manual.
+    this SAME identity is positively confirmed drained. Until then, preserve
+    active_run.json as active so the collector can finish writing/draining.
     """
     duration = validate_duration(duration_sec, MAX_NORMAL_DURATION_SEC if run_type == "normal" else MAX_DURATION_SEC)
     target_ip = validate_ipv4(target_ip)
@@ -297,7 +301,7 @@ def run_experiment(host, command, *, run_type, label="", attack_type="",
             _manifest.atomic_text(pending, json.dumps({
                 "run_id": run_id, "generation": generation, "pid": os.getpid(),
                 "planned_time": planned_time,
-            }, sort_keys=True) + "\n", mode=0o644)
+            }, sort_keys=True) + "\n", mode=0o600)
             # The orchestrator's UUID is the only run identity source. Publish
             # it atomically before asking Ryu to start; Ryu validates this exact ID.
             _manifest.atomic_text(ACTIVE_RUN_FILE, json.dumps({
@@ -343,11 +347,16 @@ def run_experiment(host, command, *, run_type, label="", attack_type="",
                 current = json.loads(ACTIVE_RUN_FILE.read_text(encoding="utf-8"))
                 if current.get("run_id") != run_id or current.get("generation") != generation:
                     raise RunLifecycleError("active_run.json identity changed during run")
+                final_status = (
+                    "inactive" if drained and not problems
+                    else "failed" if drained
+                    else "active"
+                )
                 _manifest.atomic_text(ACTIVE_RUN_FILE, json.dumps({
                     "run_id": run_id, "generation": generation,
-                    "status": "inactive" if drained else "active",
+                    "status": final_status,
                     "ended_at": get_timestamp(),
-                }, sort_keys=True) + "\n", mode=0o600)
+                }, sort_keys=True) + "\n", mode=0o644)
             except Exception as exc:
                 problems.append("active_run finalization: " + type(exc).__name__ + ": " + str(exc))
                 # Fail closed if atomic finalization fails; absence denies collection.

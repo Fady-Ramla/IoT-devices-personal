@@ -63,9 +63,11 @@ import hmac
 import ipaddress
 import os
 from pathlib import Path
+import queue
 import threading
 import time
-import uuid
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 
 from ryu.base import app_manager
@@ -111,6 +113,8 @@ try:
         UNTRUSTED,
         ACTION_ALLOW,
         ACTION_KEEP_UNTRUSTED,
+        ACTION_BLOCK_DEVICE,
+        ACTION_UNBLOCK_DEVICE,
         ACTION_REROUTE,
         MIN_SCORE,
         MAX_SCORE,
@@ -121,15 +125,15 @@ except ImportError:
         UNTRUSTED,
         ACTION_ALLOW,
         ACTION_KEEP_UNTRUSTED,
+        ACTION_QUARANTINE,
+        ACTION_RESTORE,
         ACTION_REROUTE,
         MIN_SCORE,
         MAX_SCORE,
     )
 
-
-# Do not accept legacy policy aliases for device isolation actions.
-ACTION_BLOCK_DEVICE = "BLOCK_DEVICE"
-ACTION_UNBLOCK_DEVICE = "UNBLOCK_DEVICE"
+    ACTION_BLOCK_DEVICE = ACTION_QUARANTINE
+    ACTION_UNBLOCK_DEVICE = ACTION_RESTORE
 
 # =============================================================
 # ZERO-TRUST DECISION VALIDATOR
@@ -142,7 +146,15 @@ from zero_trust.zero_trust_decision import ZeroTrustDecision
 # REROUTE EVENT
 # =============================================================
 
-from topology_monitor import EventRerouteHost
+from topology_monitor import EventRerouteHost, EventPacketInObserved
+import uuid
+
+# SHADOW_FLOW_API_INTEGRATION_V1
+# Shadow API telemetry only; enforcement remains separately gated.
+try:
+    from shadow_api_client import submit_flow_live
+except ImportError:
+    submit_flow_live = None
 
 
 # =============================================================
@@ -176,14 +188,165 @@ PACKET_HEADER = [
     "src_mac", "dst_mac", "src_ip", "dst_ip", "protocol", "src_port",
     "dst_port", "packet_length", "tcp_flags", "icmp_type", "arp_operation"
 ]
+# In switch-scoped flow rows, src_mac/dst_mac are link-local values: Packet-In
+# windows emit a value only when it is unique for that DPID; FlowStats rows
+# carry that switch's eth_src/eth_dst match. Endpoint identity is separate and
+# only populated when topology confirms the MAC is on a host-facing access port.
 FLOW_HEADER = [
     "run_id", "observation_id", "timestamp", "switch_dpid", "src_ip", "dst_ip",
     "src_port", "dst_port", "protocol", "priority", "packet_count", "byte_count",
     "packet_rate", "byte_rate", "duration_sec", "avg_packet_size", "syn_count",
     "ack_count", "rst_count", "fin_count", "syn_ack_ratio", "rst_ratio",
     "unique_dst_ports", "failed_connection_count", "tcp_fraction", "udp_fraction",
-    "icmp_fraction", "source", "src_mac", "dst_mac"
+    "icmp_fraction", "source", "src_mac", "dst_mac",
+    "src_endpoint_mac", "dst_endpoint_mac"
 ]
+LEGACY_FLOW_HEADER = FLOW_HEADER[:-2]
+MAX_MAC_OBSERVATIONS_PER_FLOW = 32
+MAX_MAC_OBSERVATION_FLOWS = 1024
+
+# Optional asynchronous AI delivery. No HTTP requests run in Ryu handlers.
+AI_API_URL = os.environ.get("SECUREIOT_AI_API_URL", "").strip()
+AI_API_TOKEN = os.environ.get("SECUREIOT_AI_API_TOKEN", "").strip()
+try:
+    AI_POST_TIMEOUT = max(0.2, min(float(os.environ.get("SECUREIOT_AI_POST_TIMEOUT", "2")), 10.0))
+except (TypeError, ValueError):
+    AI_POST_TIMEOUT = 2.0
+try:
+    AI_QUEUE_SIZE = max(1, int(os.environ.get("SECUREIOT_AI_QUEUE_SIZE", "1000")))
+except (TypeError, ValueError):
+    AI_QUEUE_SIZE = 1000
+AI_FEATURE_FIELDS = FLOW_HEADER[6:28]
+AI_CONTEXT_FIELDS = ("run_id", "observation_id", "timestamp", "switch_dpid",
+                     "src_ip", "dst_ip", "src_mac", "dst_mac",
+                     "src_endpoint_mac", "dst_endpoint_mac",
+                     "mac_observations", "mac_observations_truncated")
+
+
+def resolve_endpoint_mac(topology, local_mac_to_ip, ip):
+    """Resolve an IP to an endpoint MAC, excluding gateway/trunk identities."""
+    if topology is None or not ip:
+        return ""
+    ip_to_mac = getattr(topology, "ip_to_mac", {}) or {}
+    mac_to_ip = getattr(topology, "mac_to_ip", {}) or {}
+    host_locations = getattr(topology, "host_location", {}) or {}
+    ip_vlans = getattr(topology, "ip_vlan", {}) or {}
+    mac_vlans = getattr(topology, "mac_vlan", {}) or {}
+    vlan_port_map = getattr(topology, "vlan_port_map", {}) or {}
+    normalized_locations = {str(mac).lower(): location
+                            for mac, location in host_locations.items()}
+    # IP/MAC learning alone can point at a router or a stale next hop. Without
+    # both a learned location and the port inventory, there is no safe way to
+    # prove that the MAC belongs to an endpoint rather than a gateway.
+    if not normalized_locations or not vlan_port_map:
+        return ""
+    target_vlan = ip_vlans.get(ip)
+
+    def is_endpoint(mac):
+        normalized = str(mac or "").lower()
+        if not normalized:
+            return False
+        location = normalized_locations.get(normalized)
+        if location is None:
+            return False
+        if target_vlan is not None and mac_vlans.get(normalized) != target_vlan:
+            return False
+        try:
+            port_entry = vlan_port_map.get((int(location[0]), int(location[1])))
+        except (TypeError, ValueError, IndexError):
+            return False
+        # Only access ports face end devices. A router/gateway connected to a
+        # VLAN trunk must never be represented as the IP endpoint.
+        if not port_entry or port_entry.get("kind") != "access":
+            return False
+        return True
+
+    candidates = {
+        str(mac).lower()
+        for mapping in (mac_to_ip, local_mac_to_ip or {})
+        for mac, mapped_ip in mapping.items()
+        if str(mapped_ip) == str(ip) and is_endpoint(mac)
+    }
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    if len(candidates) > 1:
+        return ""
+    candidate = str(ip_to_mac.get(ip, "") or "").lower()
+    return candidate if is_endpoint(candidate) else ""
+
+
+def build_ai_flow_payload(record):
+    """Split one FLOW_HEADER-shaped record into model features and trace context."""
+    features = {name: record.get(name, "") for name in AI_FEATURE_FIELDS}
+    for field in ("src_port", "dst_port"):
+        value = features.get(field)
+        try:
+            text = "" if value is None else str(value).strip()
+            port = 0 if text.lower() in ("", "none", "nan", "null", "*") else int(float(text))
+            features[field] = port if 0 <= port <= 65535 else 0
+        except (TypeError, ValueError, OverflowError):
+            features[field] = 0
+    context = {name: record.get(name, "") for name in AI_CONTEXT_FIELDS}
+    context["mac_observations"] = record.get("mac_observations", [])
+    context["mac_observations_truncated"] = bool(record.get("mac_observations_truncated", False))
+    return {"features": features, "context": context}
+
+
+class AIFlowPoster:
+    """Bounded, asynchronous JSON POST client; network failures never block Ryu."""
+    def __init__(self, logger, endpoint=AI_API_URL, token=AI_API_TOKEN,
+                 timeout=AI_POST_TIMEOUT, queue_size=AI_QUEUE_SIZE):
+        self.logger = logger
+        self.endpoint = endpoint
+        self.token = token
+        self.timeout = timeout
+        self.pending = queue.Queue(maxsize=queue_size)
+        if self.endpoint:
+            self.worker = threading.Thread(target=self._run, name="ai-flow-poster", daemon=True)
+            self.worker.start()
+            self.logger.info("AI flow POST enabled; endpoint configured (URL hidden)")
+        else:
+            self.worker = None
+            self.logger.info("AI flow POST disabled; SECUREIOT_AI_API_URL is not set")
+
+    def enqueue(self, payload):
+        if not self.endpoint:
+            return False
+        try:
+            self.pending.put_nowait(payload)
+            return True
+        except queue.Full:
+            self.logger.warning("AI flow POST queue is full; dropping observation")
+            return False
+
+    def _run(self):
+        while True:
+            payload = self.pending.get()
+            try:
+                body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                headers = {"Accept": "application/json", "Content-Type": "application/json",
+                           "User-Agent": "SecureIoT-Ryu/1.0"}
+                if self.token:
+                    headers["Authorization"] = "Bearer " + self.token
+                request = Request(self.endpoint, data=body, headers=headers, method="POST")
+                with urlopen(request, timeout=self.timeout) as response:
+                    status = getattr(response, "status", None)
+                    if status is None:
+                        status = response.getcode()
+                    status = int(status if status is not None else 200)
+                    response.read()
+                if 200 <= status < 300:
+                    self.logger.info("AI flow POST accepted observation_id=%s HTTP %d",
+                                     payload.get("context", {}).get("observation_id", ""), status)
+                else:
+                    self.logger.warning("AI flow POST returned HTTP %d", status)
+            except (OSError, ValueError, URLError) as exc:
+                self.logger.warning("AI flow POST failed: %s", exc)
+            except Exception:
+                self.logger.exception("Unexpected AI flow POST worker error")
+            finally:
+                self.pending.task_done()
+
 PACKET_FLOW_WINDOW = 10.0
 
 # -------------------------------------------------------------
@@ -421,6 +584,50 @@ class NetworkActionController(ControllerBase):
                 }).encode("utf-8")
             )
 
+    @route("shadow_verdict", "/shadow/verdict", methods=["POST"])
+    def shadow_verdict(self, req, **kwargs):
+        """Apply only explicitly enabled, scoped Shadow device verdicts."""
+        expected_token = getattr(self.monitor, "control_token", "")
+        supplied_token = req.headers.get("X-SecureIoT-Token", "")
+        if not expected_token:
+            return Response(status=503, content_type="application/json",
+                            charset="utf-8", body=json.dumps({
+                                "success": False, "status": "unavailable",
+                                "message": "Zero Trust control token is not configured"
+                            }).encode("utf-8"))
+        if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+            return Response(status=401, content_type="application/json",
+                            charset="utf-8", body=json.dumps({
+                                "success": False, "status": "unauthorized",
+                                "message": "Valid Zero Trust control token required"
+                            }).encode("utf-8"))
+        try:
+            payload = json.loads(req.body.decode("utf-8"))
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            return Response(status=400, content_type="application/json",
+                            charset="utf-8", body=json.dumps({
+                                "success": False, "status": "error",
+                                "message": "Invalid JSON", "error": str(exc)
+                            }).encode("utf-8"))
+        if not isinstance(payload, dict):
+            return Response(status=400, content_type="application/json",
+                            charset="utf-8", body=json.dumps({
+                                "success": False, "status": "error",
+                                "message": "JSON object required"
+                            }).encode("utf-8"))
+        try:
+            result = self.monitor.execute_shadow_api_verdict(payload)
+        except Exception as exc:
+            self.monitor.logger.exception("Shadow verdict enforcement failed")
+            return Response(status=500, content_type="application/json",
+                            charset="utf-8", body=json.dumps({
+                                "success": False, "status": "error",
+                                "message": str(exc)
+                            }).encode("utf-8"))
+        return Response(status=200 if result.get("success") else 400,
+                        content_type="application/json", charset="utf-8",
+                        body=json.dumps(result).encode("utf-8"))
+
     @route(
         "security_decision",
         "/security/decision",
@@ -513,7 +720,19 @@ class NetworkActionController(ControllerBase):
 
         reason = data.get("reason", "REST link action")
         if action == "isolate":
-            success = topology.isolate_link(src_dpid, dst_dpid)
+            recovery_after = data.get("recovery_after")
+            try:
+                recovery_after = (None if recovery_after is None
+                                  else float(recovery_after))
+                if recovery_after is not None and not 0 <= recovery_after <= 3600:
+                    raise ValueError("recovery_after must be between 0 and 3600")
+            except (TypeError, ValueError) as exc:
+                return Response(
+                    status=400, content_type="application/json", charset="utf-8",
+                    body=json.dumps({"success": False, "status": "error",
+                                     "message": str(exc)}).encode("utf-8"))
+            success = topology.isolate_link(
+                src_dpid, dst_dpid, recovery_after=recovery_after)
         else:
             success = topology.restore_link(src_dpid, dst_dpid)
 
@@ -688,7 +907,8 @@ class TrafficMonitorMerged(
         "wsgi": WSGIApplication
     }
     _EVENTS = [
-        EventRerouteHost
+        EventRerouteHost,
+        EventPacketInObserved
     ]
     def __init__(
         self,
@@ -760,6 +980,7 @@ class TrafficMonitorMerged(
         # PacketIn-derived flow windows used when FlowStats contains only
         # MAC forwarding matches. This is telemetry state, not forwarding.
         self.packet_flow_windows = {}
+        self.packet_flow_mac_observations = {}
 
         # -----------------------------------------------------
         # Action history
@@ -809,6 +1030,20 @@ class TrafficMonitorMerged(
         self.flow_requests = {}
         self.flow_request_sequence = 0
         self.flow_used_xids = {}
+        self.ai_flow_poster = AIFlowPoster(self.logger)
+
+        # Independent telemetry run; never creates or changes
+        # active_run.json and never writes Dataset CSV files.
+        self.shadow_live_run = {
+            "run_id": str(uuid.uuid4()),
+            "generation": 0,
+            "state": "active",
+            "datapaths": {},
+            "last_sequence": {},
+            "final_done": set(),
+            "pending_final": {},
+            "shadow_live_only": True,
+        }
 
         # -----------------------------------------------------
         # WSGI registration
@@ -964,19 +1199,38 @@ class TrafficMonitorMerged(
                 and type(data.get("generation")) is int
                 and data.get("generation") == run.get("generation"))
     def _ready_datapaths_locked(self):
-        return {dpid: dp for dpid, dp in self.datapaths.items()
-                if getattr(dp, "state", MAIN_DISPATCHER) == MAIN_DISPATCHER}
+        # FlowStatsReply is handled only in MAIN_DISPATCHER. Never advertise
+        # CONFIG_DISPATCHER datapaths as collector-ready.
+        ready = {
+            dpid: dp for dpid, dp in self.datapaths.items()
+            if getattr(dp, "state", None) == MAIN_DISPATCHER
+        }
+
+        # TopologyMonitor is the authoritative datapath registry during
+        # startup. Import only fully negotiated MAIN_DISPATCHER datapaths.
+        topology = self._get_topology_monitor()
+        topology_datapaths = getattr(topology, "datapaths", {}) or {}
+
+        for dpid, datapath in topology_datapaths.items():
+            if getattr(datapath, "state", None) == MAIN_DISPATCHER:
+                self.datapaths[dpid] = datapath
+                ready[dpid] = datapath
+
+        return ready
+
     def _dataset_status_locked(self):
         run = self.dataset_run
         if run is None:
             return {"success": not bool(self.dataset_error), "state": "idle",
                     "run_id": None, "generation": None,
                     "connected_switches": len(self._ready_datapaths_locked()),
+                    "forwarding_flows_reset": False,
                     "error": self.dataset_error, "closed": self.dataset_closed}
         return {
             "success": not bool(self.dataset_error or run["drain_errors"]),
             "state": run["state"], "run_id": run["run_id"],
             "generation": run["generation"],
+            "forwarding_flows_reset": run["forwarding_flows_reset"],
             "expected_switches": run["expected_switches"],
             "connected_switches": len(self._ready_datapaths_locked()),
             "switches": sorted(run["datapaths"]),
@@ -990,6 +1244,13 @@ class TrafficMonitorMerged(
     def dataset_run_status(self):
         with self.dataset_lock:
             return self._dataset_status_locked()
+    def _reset_topology_forwarding_flows(self):
+        """Delete forwarding rules owned and tracked by TopologyMonitor."""
+        topology = self._get_topology_monitor()
+        clear_flows = getattr(topology, "clear_all_flows", None)
+        if not callable(clear_flows):
+            raise RuntimeError("TopologyMonitor.clear_all_flows is unavailable")
+        clear_flows()
     def start_dataset_run(self, run_id, generation, expected_switches=6):
         if (not self._valid_run_identity(run_id, generation)
                 or type(expected_switches) is not int or expected_switches < 1):
@@ -998,18 +1259,50 @@ class TrafficMonitorMerged(
             if self.dataset_error or self.dataset_closed:
                 return 503, {"success": False, "message": self.dataset_error or "Monitor closed"}
             if self.dataset_run and self.dataset_run["state"] != "drained":
-                return 409, {"success": False, "message": "An active/draining run already exists"}
+                message = "An active/draining run already exists"
+                self.logger.error(
+                    "DATASET START REJECTED: %s current=%r requested_run=%s generation=%r",
+                    message, self.dataset_run, run_id, generation)
+                return 409, {"success": False, "message": message}
+
             if run_id in self.used_run_ids:
-                return 409, {"success": False, "message": "run_id has already been used"}
+                message = "run_id has already been used"
+                self.logger.error(
+                    "DATASET START REJECTED: %s run=%s generation=%r",
+                    message, run_id, generation)
+                return 409, {"success": False, "message": message}
+
             candidate = {"run_id": run_id, "generation": generation}
             if not self._active_run_matches(candidate):
-                return 409, {"success": False,
-                             "message": "active_run.json missing, invalid, inactive, or identity mismatch"}
+                try:
+                    active_contents = ACTIVE_RUN_FILE.read_text(encoding="utf-8")
+                except Exception as exc:
+                    active_contents = "READ_ERROR:%s" % exc
+                message = "active_run.json missing, invalid, inactive, or identity mismatch"
+                self.logger.error(
+                    "DATASET START REJECTED: %s requested=%r active_file=%s",
+                    message, candidate, active_contents.strip())
+                return 409, {"success": False, "message": message}
             datapaths = self._ready_datapaths_locked()
             if len(datapaths) < expected_switches:
-                return 409, {"success": False, "message": "Insufficient connected datapaths",
+                message = "Insufficient connected datapaths"
+                self.logger.error(
+                    "DATASET START REJECTED: %s connected=%s expected=%s run=%s generation=%r",
+                    message, len(datapaths), expected_switches, run_id, generation)
+                return 409, {"success": False, "message": message,
                              "connected_switches": len(datapaths),
                              "expected_switches": expected_switches}
+            topology_monitor = self._get_topology_monitor()
+            if topology_monitor is None:
+                return 503, {"success": False,
+                             "message": "TopologyMonitor unavailable for collection reset"}
+            try:
+                topology_monitor.reset_for_dataset_collection()
+                self._reset_topology_forwarding_flows()
+            except Exception as exc:
+                message = "Forwarding reset failed before dataset run: %s" % exc
+                self.logger.exception(message)
+                return 503, {"success": False, "message": message}
             try:
                 packet_handle, flow_handle, packet_path, flow_path = self._open_run_csvs_locked(run_id)
                 with open(DATASET_RUN_LEDGER, "a", encoding="utf-8") as ledger:
@@ -1038,6 +1331,7 @@ class TrafficMonitorMerged(
             self.flow_baselines.clear()
             self.flow_last_seen.clear()
             self.packet_flow_windows.clear()
+            self.packet_flow_mac_observations.clear()
             self.flow_requests.clear()  # unknown/old replies are dropped, never relabelled
             self.packet_file, self.flow_file = packet_handle, flow_handle
             self.packet_writer, self.flow_writer = csv.writer(packet_handle), csv.writer(flow_handle)
@@ -1045,6 +1339,7 @@ class TrafficMonitorMerged(
             self.dataset_run = {
                 "run_id": run_id, "generation": generation, "state": "active",
                 "expected_switches": expected_switches, "datapaths": datapaths,
+                "forwarding_flows_reset": True,
                 "pending_final": {}, "final_done": set(), "last_sequence": {},
                 "drain_errors": {}, "issuing_final": False,
                 "started_at": time.time(), "stopped_at": None,
@@ -1132,11 +1427,15 @@ class TrafficMonitorMerged(
             with path.open(newline="", encoding="utf-8") as handle:
                 reader = csv.reader(handle, strict=True)
                 actual = next(reader, None)
-                if actual != header:
+                valid_headers = [header]
+                if header == FLOW_HEADER:
+                    valid_headers.append(LEGACY_FLOW_HEADER)
+                if actual not in valid_headers:
                     raise ValueError("CSV header mismatch: %s" % path)
+                expected_width = len(actual)
                 observation_ids = set()
                 for row in reader:
-                    if (len(row) != len(header) or row[0] != run_id
+                    if (len(row) != expected_width or row[0] != run_id
                             or not row[1] or row[1] in observation_ids):
                         raise ValueError("Invalid row/run_id/observation_id in %s" % path)
                     observation_ids.add(row[1])
@@ -1448,25 +1747,90 @@ class TrafficMonitorMerged(
             # Write feature row.
             # -------------------------------------------------
 
-            self._write_flow_feature_locked([
-                now,
-                dpid,
-                src_ip,
-                dst_ip,
-                src_port,
-                dst_port,
-                protocol,
-                stat.priority,
-                packet_count,
-                byte_count,
-                packet_rate,
-                byte_rate,
-                duration_sec,
-                byte_count / max(packet_count, 1),
-                0, 0, 0, 0, 0.0, 0.0, 0, 0,
-                float(protocol == 6), float(protocol == 17), float(protocol == 1),
-                "switch_flow_stats", src_mac, dst_mac
-            ], run)
+            topology = self._get_topology_monitor()
+            if run.get("shadow_live_only"):
+                # Independent Shadow polling is telemetry, not a Dataset row.
+                flow_row_written = True
+            else:
+                flow_row_written = self._write_flow_feature_locked([
+                    now,
+                    dpid,
+                    src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                    protocol,
+                    stat.priority,
+                    packet_count,
+                    byte_count,
+                    packet_rate,
+                    byte_rate,
+                    duration_sec,
+                    byte_count / max(packet_count, 1),
+                    0, 0, 0, 0, 0.0, 0.0, 0, 0,
+                    float(protocol == 6), float(protocol == 17), float(protocol == 1),
+                    "switch_flow_stats", src_mac, dst_mac,
+                    resolve_endpoint_mac(topology, self.mac_to_ip, src_ip),
+                    resolve_endpoint_mac(topology, self.mac_to_ip, dst_ip)
+                ], run)
+
+            # Submit real interval deltas to Shadow; do not send a first-poll
+            # baseline or unsupported/incomplete flow observations.
+            try:
+                protocol_number = int(protocol)
+            except (TypeError, ValueError):
+                protocol_number = -1
+
+            if (
+                flow_row_written
+                and submit_flow_live is not None
+                and os.environ.get("SHADOW_API_LIVE") == "1"
+                and protocol_number in (1, 6, 17)
+                and src_ip
+                and dst_ip
+                and packet_delta > 0
+                and time_delta > 0
+            ):
+                try:
+                    if protocol_number == 1:
+                        destination_port = 0
+                    else:
+                        destination_port = int(dst_port)
+                        if not 1 <= destination_port <= 65535:
+                            raise ValueError("Invalid TCP/UDP destination port")
+
+                    protocol_name = {
+                        1: "icmp",
+                        6: "tcp",
+                        17: "udp",
+                    }[protocol_number]
+
+                    submit_flow_live({
+                        "run_id": run["run_id"],
+                        "observation_id": "%s_switch_%d_%s" % (
+                            run["run_id"], dpid, uuid.uuid4().hex
+                        ),
+                        "src_ip": str(src_ip),
+                        "dst_ip": str(dst_ip),
+                        "dst_port": destination_port,
+                        "protocol": protocol_name,
+                        "ip_proto": protocol_number,
+                        "packet_count": int(packet_delta),
+                        "byte_count": int(max(byte_delta, 0)),
+                        "packet_rate": float(packet_rate),
+                        "byte_rate": float(byte_rate),
+                        "duration_sec": float(max(time_delta, 0.001)),
+                        "switch_dpid": int(dpid),
+                        "priority": int(stat.priority),
+                    })
+                except (TypeError, ValueError) as exc:
+                    self.logger.debug(
+                        "Shadow FlowStats observation skipped: %s", exc
+                    )
+                except Exception:
+                    self.logger.exception(
+                        "Shadow FlowStats submission failed"
+                    )
     def _flush_packet_flow_windows_locked(self, run=None):
         """Flush windows while dataset_lock is already held."""
         for key, state in list(self.packet_flow_windows.items()):
@@ -1506,6 +1870,14 @@ class TrafficMonitorMerged(
             if self.flow_rows_since_flush >= CSV_FLUSH_EVERY:
                 self.flow_file.flush()
                 self.flow_rows_since_flush = 0
+        if row[25] == "packetin_window":
+            record = dict(zip(FLOW_HEADER, [run["run_id"], observation_id] + list(row)))
+            mac_key = (run["run_id"], run["generation"], str(row[2]), str(row[3]),
+                       str(row[6]), str(row[4] or ""), str(row[5] or ""))
+            tracker = self.packet_flow_mac_observations.get(mac_key, {})
+            record["mac_observations"] = list(tracker.get("items", []))
+            record["mac_observations_truncated"] = bool(tracker.get("truncated", False))
+            self.ai_flow_poster.enqueue(build_ai_flow_payload(record))
         return True
     def _get_topology_monitor(self):
 
@@ -2022,7 +2394,6 @@ class TrafficMonitorMerged(
         except Exception:
             self.dataset_error = "Run-specific CSV/ledger initialization failed"
             raise
-    @handler.set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(
         self,
         ev
@@ -2042,8 +2413,6 @@ class TrafficMonitorMerged(
         self._install_table_miss(
             datapath
         )
-    @handler.set_ev_cls(
-        ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
     def state_change_handler(
         self,
         ev
@@ -2154,7 +2523,7 @@ class TrafficMonitorMerged(
         datapath.send_msg(
             mod
         )
-    @handler.set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
+    @handler.set_ev_cls(EventPacketInObserved)
     def packet_in_handler(
         self,
         ev
@@ -2199,23 +2568,6 @@ class TrafficMonitorMerged(
 
         if eth_pkt.ethertype == 0x88CC:
 
-            return
-
-        # Collection uses the same validated access/trunk port map as the
-        # forwarding owner.  Without it, fail closed: do not append telemetry
-        # from an unknown port, stale topology, or a source outside its zone.
-        topology = self._get_topology_monitor()
-        if topology is None or not topology.vlan_map_ready:
-            return
-        try:
-            in_port = int(in_port)
-        except (TypeError, ValueError):
-            return
-        vlan_id = topology._resolve_ingress_vlan(
-            datapath, in_port, msg, pkt)
-        if vlan_id is None or not topology._source_ip_allowed(
-            vlan_id, pkt, datapath, in_port
-        ):
             return
 
         src_mac = eth_pkt.src
@@ -2389,7 +2741,8 @@ class TrafficMonitorMerged(
         if packet_run is not None and ipv4_pkt is not None:
             self._update_packet_flow_window(
                 packet_timestamp, packet_run, dpid, src_ip, dst_ip,
-                src_port, dst_port, protocol, packet_length, tcp_flags
+                src_port, dst_port, protocol, packet_length, tcp_flags,
+                src_mac, dst_mac
             )
 
         # -----------------------------------------------------
@@ -2493,7 +2846,7 @@ class TrafficMonitorMerged(
             return False
     def _update_packet_flow_window(self, now, run, dpid, src_ip, dst_ip,
                                    src_port, dst_port, protocol,
-                                   packet_length, tcp_flags):
+                                   packet_length, tcp_flags, src_mac="", dst_mac=""):
         """Aggregate observed IPv4 packets into run-scoped flow windows."""
         try:
             protocol = int(protocol)
@@ -2505,7 +2858,27 @@ class TrafficMonitorMerged(
                 or protocol not in (1, 6, 17)):
             return
         identity = (run["run_id"], run["generation"])
-        key = identity + (dpid, str(src_addr), str(dst_addr), protocol)
+        src_port_key = "" if src_port in (None, "") else str(src_port)
+        dst_port_key = "" if dst_port in (None, "") else str(dst_port)
+        protocol_name = {6: "tcp", 17: "udp", 1: "icmp"}.get(protocol, str(protocol))
+        mac_key = (run["run_id"], run["generation"], str(src_addr), str(dst_addr),
+                   protocol_name, src_port_key, dst_port_key)
+        tracker = self.packet_flow_mac_observations.get(mac_key)
+        if tracker is None:
+            if len(self.packet_flow_mac_observations) >= MAX_MAC_OBSERVATION_FLOWS:
+                self.packet_flow_mac_observations.pop(next(iter(self.packet_flow_mac_observations)))
+            tracker = {"items": [], "seen": set(), "truncated": False}
+            self.packet_flow_mac_observations[mac_key] = tracker
+        observed = (int(dpid), str(src_mac or "").lower(), str(dst_mac or "").lower())
+        if observed not in tracker["seen"]:
+            if len(tracker["items"]) < MAX_MAC_OBSERVATIONS_PER_FLOW:
+                tracker["seen"].add(observed)
+                tracker["items"].append({"switch_dpid": observed[0],
+                                          "src_mac": observed[1], "dst_mac": observed[2]})
+            else:
+                tracker["truncated"] = True
+        key = identity + (dpid, str(src_addr), str(dst_addr), protocol,
+                          src_port_key, dst_port_key)
         state = self.packet_flow_windows.get(key)
         if state is None or now - state["start_time"] >= PACKET_FLOW_WINDOW:
             if state is not None:
@@ -2529,7 +2902,7 @@ class TrafficMonitorMerged(
     def _write_packet_flow_window(self, key, state, lock_held=False):
         if not state or state["packet_count"] <= 0:
             return False
-        _, _, dpid, src_ip, dst_ip, protocol = key
+        _, _, dpid, src_ip, dst_ip, protocol, src_port_key, dst_port_key = key
         run = state["run"]
         if self.dataset_run is not run or run["state"] not in ("active", "draining"):
             return False
@@ -2538,6 +2911,22 @@ class TrafficMonitorMerged(
         packets, byte_count = state["packet_count"], state["byte_count"]
         syn, ack, rst = state["syn_count"], state["ack_count"], state["rst_count"]
         name = {6: "tcp", 17: "udp", 1: "icmp"}.get(protocol, str(protocol))
+        topology = self._get_topology_monitor()
+        src_endpoint_mac = resolve_endpoint_mac(topology, getattr(self, "mac_to_ip", {}), src_ip)
+        dst_endpoint_mac = resolve_endpoint_mac(topology, getattr(self, "mac_to_ip", {}), dst_ip)
+        tracker_key = (run["run_id"], run["generation"], str(src_ip), str(dst_ip),
+                       name, str(src_port_key), str(dst_port_key))
+        tracker = getattr(self, "packet_flow_mac_observations", {}).get(tracker_key, {})
+        local_observations = [item for item in tracker.get("items", [])
+                              if int(item.get("switch_dpid", -1)) == int(dpid)]
+
+        def unique_link_mac(field):
+            values = {str(item.get(field, "") or "").lower()
+                      for item in local_observations if item.get(field)}
+            return next(iter(values)) if len(values) == 1 else ""
+
+        src_link_mac = unique_link_mac("src_mac")
+        dst_link_mac = unique_link_mac("dst_mac")
         row = [end_time, dpid, src_ip, dst_ip,
                next(iter(state["src_ports"])) if len(state["src_ports"]) == 1 else "",
                next(iter(state["dst_ports"])) if len(state["dst_ports"]) == 1 else "",
@@ -2545,7 +2934,8 @@ class TrafficMonitorMerged(
                duration, byte_count / max(packets, 1), syn, ack, rst, state["fin_count"],
                syn / max(ack, 1), rst / max(packets, 1), len(state["dst_ports"]),
                max(syn - ack, 0), float(protocol == 6), float(protocol == 17),
-               float(protocol == 1), "packetin_window", "", ""]
+               float(protocol == 1), "packetin_window", src_link_mac, dst_link_mac,
+               src_endpoint_mac, dst_endpoint_mac]
         if lock_held:
             return self._write_flow_feature_locked(row, run)
         return self._write_flow_feature(row, run)
@@ -2566,61 +2956,168 @@ class TrafficMonitorMerged(
             hub.sleep(FLOW_POLL_INTERVAL)
     def _request_flow_stats(self, datapath):
         with self.dataset_lock:
-            run = self.dataset_run
-            if (not run or run["state"] != "active"
-                    or self.dataset_error or self.dataset_closed):
+            if self.dataset_closed:
                 return None
+
             if self.datapaths.get(datapath.id) is not datapath:
                 return None
-            owner = run["datapaths"].get(datapath.id)
-            if owner is None:
+
+            dataset_run = self.dataset_run
+
+            if dataset_run and dataset_run.get("state") == "active":
+                # Preserve the existing fail-closed Dataset behavior.
+                if self.dataset_error:
+                    return None
+                run = dataset_run
+
+            elif dataset_run and dataset_run.get("state") == "draining":
+                # Let the Dataset final snapshots finish before starting
+                # a separate Shadow-only polling stream.
+                return None
+
+            else:
+                if (
+                    os.environ.get("SHADOW_API_LIVE") != "1"
+                    or os.environ.get("SHADOW_API_CONTINUOUS") != "1"
+                ):
+                    return None
+                run = self.shadow_live_run
+
+            if run is self.shadow_live_run:
+                # A reconnect may replace a datapath while telemetry is live.
+                previous = run["datapaths"].get(datapath.id)
+                if previous is not None and previous is not datapath:
+                    for pending, item in list(self.flow_requests.items()):
+                        if (
+                            item["run"] is run
+                            and item["datapath"] is previous
+                        ):
+                            self.flow_requests.pop(pending, None)
+
                 run["datapaths"][datapath.id] = datapath
-            elif owner is not datapath:
-                run["drain_errors"][str(datapath.id)] = "Datapath reconnected during run"
+
+            else:
+                # Keep the original strict Dataset datapath ownership checks.
+                owner = run["datapaths"].get(datapath.id)
+                if owner is None:
+                    run["datapaths"][datapath.id] = datapath
+                elif owner is not datapath:
+                    run["drain_errors"][str(datapath.id)] = (
+                        "Datapath reconnected during run"
+                    )
+                    return None
+
+            # Bound pending polls: one multipart request per connection/run.
+            if any(
+                item["datapath"] is datapath and item["run"] is run
+                for item in self.flow_requests.values()
+            ):
                 return None
-            # Bound pending polls: one multipart request per connection.
-            if any(r["datapath"] is datapath and r["run"] is run
-                   for r in self.flow_requests.values()):
-                return None
+
             return self._request_flow_stats_locked(datapath, run)
+
     @handler.set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
     def flow_stats_reply_handler(self, ev):
         msg = ev.msg
         datapath = msg.datapath
         key = (id(datapath), msg.xid)
+
         with self.dataset_lock:
             owner = self.flow_requests.get(key)
-            run = self.dataset_run
-            if (not owner or owner["datapath"] is not datapath
-                    or owner["run"] is not run or not run
-                    or (owner["run_id"], owner["generation"]) != (run["run_id"], run["generation"])
-                    or run["state"] not in ("active", "draining")
-                    or self.dataset_error or self.dataset_closed):
-                return  # unsolicited, stale generation/run, or closed collection
+
+            if not owner or owner["datapath"] is not datapath:
+                return
+
+            run = owner["run"]
+            shadow_only = run is self.shadow_live_run
+
+            if shadow_only:
+                dataset_run = self.dataset_run
+                dataset_busy = (
+                    dataset_run is not None
+                    and dataset_run.get("state") in ("active", "draining")
+                )
+
+                shadow_valid = (
+                    run["state"] == "active"
+                    and (owner["run_id"], owner["generation"])
+                    == (run["run_id"], run["generation"])
+                    and os.environ.get("SHADOW_API_LIVE") == "1"
+                    and os.environ.get("SHADOW_API_CONTINUOUS") == "1"
+                    and not self.dataset_closed
+                    and not dataset_busy
+                    and self.datapaths.get(datapath.id) is datapath
+                    and run["datapaths"].get(datapath.id) is datapath
+                )
+
+                if not shadow_valid:
+                    self.flow_requests.pop(key, None)
+                    return
+
+            else:
+                # Original Dataset ownership and lifecycle checks.
+                current_run = self.dataset_run
+                if (
+                    run is not current_run
+                    or not current_run
+                    or (owner["run_id"], owner["generation"])
+                    != (current_run["run_id"], current_run["generation"])
+                    or current_run["state"] not in ("active", "draining")
+                    or self.dataset_error
+                    or self.dataset_closed
+                ):
+                    return  # unsolicited, stale generation/run, or closed collection
+
             owner["body"].extend(msg.body)
+
             if msg.flags & datapath.ofproto.OFPMPF_REPLY_MORE:
-                return  # no delta and no drain completion before the last part
+                return  # wait for the final multipart reply
+
             self.flow_requests.pop(key, None)
             dpid = datapath.id
-            if dpid in run["final_done"]:
+
+            if not shadow_only and dpid in run["final_done"]:
                 return
+
             if owner["sequence"] > run["last_sequence"].get(dpid, -1):
                 try:
-                    self._process_flow_stats_locked(datapath, owner["body"], run)
+                    self._process_flow_stats_locked(
+                        datapath, owner["body"], run
+                    )
                     run["last_sequence"][dpid] = owner["sequence"]
+
                 except Exception as exc:
-                    self.dataset_error = "FlowStats processing/write failed: %s" % exc
-                    self.logger.exception("FlowStats processing failed")
+                    if not shadow_only:
+                        self.dataset_error = (
+                            "FlowStats processing/write failed: %s" % exc
+                        )
+                        self.logger.exception(
+                            "FlowStats processing failed"
+                        )
+                    else:
+                        self.logger.exception(
+                            "Shadow-only FlowStats processing failed"
+                        )
                     return
-            if owner["final"] and run["pending_final"].get(dpid) == key:
+
+            if (
+                not shadow_only
+                and owner["final"]
+                and run["pending_final"].get(dpid) == key
+            ):
                 run["pending_final"].pop(dpid)
                 run["final_done"].add(dpid)
-                # Older polls can neither alter the baseline nor write after
-                # this connection's final snapshot, even if delivered later.
+
+                # Older polls cannot write after the final snapshot.
                 for pending, item in list(self.flow_requests.items()):
-                    if item["run"] is run and item["datapath"] is datapath:
+                    if (
+                        item["run"] is run
+                        and item["datapath"] is datapath
+                    ):
                         self.flow_requests.pop(pending, None)
+
                 self._maybe_finish_dataset_run_locked(run)
+
     def _write_packet_feature(self, row, run=None):
         with self.dataset_lock:
             if (run is None or self.dataset_run is not run or run["state"] != "active"
@@ -2765,9 +3262,89 @@ class TrafficMonitorMerged(
         self.security_decisions[request_id] = telemetry
         result.update({"decision": decision, "telemetry": telemetry})
         return result
+    def execute_shadow_api_verdict(self, payload):
+        """Validate Shadow's IP-based verdict before enforcing a MAC block.
+
+        Shadow is observational unless SHADOW_ENFORCE=1. Automatic unblock is
+        deliberately disabled unless SHADOW_AUTO_UNBLOCK=1. Scope is limited
+        by VLAN and, unless ALL_ACCESS is enabled, an explicit IP allowlist.
+        """
+        if not isinstance(payload, dict):
+            return {"success": False, "status": "rejected", "message": "payload must be an object"}
+        if os.environ.get("SHADOW_ENFORCE", "0").strip().lower() not in {"1", "true", "yes"}:
+            return {"success": False, "status": "disabled", "message": "Shadow enforcement is disabled"}
+        decision = str(payload.get("decision", "")).strip().upper()
+        if decision not in {"BLOCK_DEVICE", "UNBLOCK_DEVICE"}:
+            return {"success": False, "status": "rejected", "message": "unsupported decision"}
+        if decision == "UNBLOCK_DEVICE" and os.environ.get("SHADOW_AUTO_UNBLOCK", "0").strip().lower() not in {"1", "true", "yes"}:
+            return {"success": False, "status": "rejected", "message": "automatic unblock is disabled"}
+        requested_ip = payload.get("requested_src_ip")
+        response_ip = payload.get("response_src_ip")
+        try:
+            requested_ip = str(ipaddress.ip_address(str(requested_ip).strip()))
+            response_ip = str(ipaddress.ip_address(str(response_ip).strip()))
+        except (ValueError, TypeError, AttributeError):
+            return {"success": False, "status": "rejected", "message": "valid requested and response source IPs are required"}
+        if requested_ip != response_ip:
+            return {"success": False, "status": "rejected", "message": "requested and response source IPs do not match"}
+        topology = self._get_topology_monitor()
+        if topology is None:
+            return {"success": False, "status": "unavailable", "message": "TopologyMonitor is not available"}
+        protected = {x.strip() for x in os.environ.get("SECUREIOT_PROTECTED_IPS", "").split(",") if x.strip()}
+        if requested_ip in protected:
+            return {"success": False, "status": "rejected", "message": "protected IP cannot be blocked"}
+        mac_map = getattr(topology, "ip_to_mac", {})
+        mac = mac_map.get(requested_ip) if isinstance(mac_map, dict) else None
+        if not mac:
+            return {"success": False, "status": "unavailable", "message": "source IP has no learned MAC identity"}
+        vlan_map = getattr(topology, "ip_vlan", {})
+        mac_vlan_map = getattr(topology, "mac_vlan", {})
+        vlan_id = vlan_map.get(requested_ip) if isinstance(vlan_map, dict) else None
+        try:
+            vlan_id = int(vlan_id)
+        except (TypeError, ValueError):
+            return {"success": False, "status": "unavailable", "message": "source VLAN is unknown"}
+        allowed_vlans = {x.strip() for x in os.environ.get("SHADOW_ENFORCEMENT_VLANS", "").split(",") if x.strip()}
+        if allowed_vlans and str(vlan_id) not in allowed_vlans:
+            return {"success": False, "status": "rejected", "message": "source VLAN is outside enforcement scope"}
+        all_access = os.environ.get("SHADOW_ENFORCEMENT_ALL_ACCESS", "0").strip().lower() in {"1", "true", "yes"}
+        allow_ips = {x.strip() for x in os.environ.get("SHADOW_ENFORCEMENT_IPS", "").split(",") if x.strip()}
+        if not all_access and requested_ip not in allow_ips:
+            return {"success": False, "status": "rejected", "message": "source IP is outside enforcement allowlist"}
+        if all_access:
+            if getattr(topology, "vlan_map_ready", False) is not True:
+                return {"success": False, "status": "unavailable", "message": "VLAN endpoint inventory is not ready"}
+            location = getattr(topology, "host_location", {}).get(mac)
+            entry = getattr(topology, "vlan_port_map", {}).get(tuple(location), {}) if location else {}
+            if entry.get("kind") != "access" or entry.get("role") != "endpoint":
+                return {"success": False, "status": "rejected", "message": "source is not an access endpoint"}
+            try:
+                observed_mac_vlan = int(mac_vlan_map.get(mac, -1))
+                observed_port_vlan = int(entry.get("vlan_id", -1))
+            except (TypeError, ValueError):
+                return {"success": False, "status": "rejected",
+                        "message": "source MAC/VLAN identity is invalid"}
+            if observed_mac_vlan != vlan_id or observed_port_vlan != vlan_id:
+                return {"success": False, "status": "rejected", "message": "source MAC/VLAN identity mismatch"}
+        request_id = payload.get("request_id") or payload.get("observation_id")
+        raw_flow = payload.get("attack_flow")
+        attack_flow = None
+        if isinstance(raw_flow, dict):
+            attack_flow = {
+                "src_ip": raw_flow.get("src_ip") or requested_ip,
+                "dst_ip": raw_flow.get("dst_ip"),
+                "ip_proto": raw_flow.get("ip_proto"),
+                "dst_port": raw_flow.get("dst_port"),
+            }
+        return self.execute_security_action(
+            host_ip=requested_ip, mac=mac,
+            action=ACTION_BLOCK_DEVICE if decision == "BLOCK_DEVICE" else ACTION_UNBLOCK_DEVICE,
+            request_id=request_id, reason=payload.get("reason") or "Shadow API verdict",
+            attack_flow=attack_flow)
+
     def execute_security_action(
         self, host_ip=None, action=None, request_id=None, trust_state=None,
-        trust_score=None, reason=None, mac=None
+        trust_score=None, reason=None, mac=None, attack_flow=None
     ):
         action = str(action or "").strip().upper()
         validation = self._validate_network_decision(
@@ -2789,10 +3366,28 @@ class TrafficMonitorMerged(
                 return {"success": False, "status": "unavailable",
                         "message": "TopologyMonitor is not available",
                         "action": action, "mac": mac, "ip": host_ip}
-            method = (topology.block_device if action == ACTION_BLOCK_DEVICE
-                      else topology.unblock_device)
-            result = method(mac=mac, ip=host_ip, request_id=request_id,
-                            reason=reason)
+            classifier = getattr(topology, "classify_security_target", None)
+            target = classifier(ip=host_ip, mac=mac) if callable(classifier) else {}
+            target_type = target.get("target_type") if isinstance(target, dict) else None
+            if target_type == "load_balancer":
+                method = (topology.block_load_balancer
+                          if action == ACTION_BLOCK_DEVICE
+                          else topology.unblock_load_balancer)
+                if action == ACTION_BLOCK_DEVICE:
+                    result = method(ip=host_ip, mac=mac,
+                                    request_id=request_id, reason=reason)
+                else:
+                    result = method(request_id=request_id, reason=reason)
+                result["target_type"] = "load_balancer"
+            else:
+                method = (topology.block_device if action == ACTION_BLOCK_DEVICE
+                          else topology.unblock_device)
+                if action == ACTION_BLOCK_DEVICE:
+                    result = method(mac=mac, ip=host_ip, request_id=request_id,
+                                    reason=reason, attack_flow=attack_flow)
+                else:
+                    result = method(mac=mac, ip=host_ip, request_id=request_id,
+                                    reason=reason)
             self._record_action(
                 request_id=request_id, host_ip=host_ip, mac=mac, action=action,
                 status=result.get("status", "failed"), reason=reason)
