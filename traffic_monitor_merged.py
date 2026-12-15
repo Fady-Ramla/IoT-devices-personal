@@ -1748,27 +1748,89 @@ class TrafficMonitorMerged(
             # -------------------------------------------------
 
             topology = self._get_topology_monitor()
-            self._write_flow_feature_locked([
-                now,
-                dpid,
-                src_ip,
-                dst_ip,
-                src_port,
-                dst_port,
-                protocol,
-                stat.priority,
-                packet_count,
-                byte_count,
-                packet_rate,
-                byte_rate,
-                duration_sec,
-                byte_count / max(packet_count, 1),
-                0, 0, 0, 0, 0.0, 0.0, 0, 0,
-                float(protocol == 6), float(protocol == 17), float(protocol == 1),
-                "switch_flow_stats", src_mac, dst_mac,
-                resolve_endpoint_mac(topology, self.mac_to_ip, src_ip),
-                resolve_endpoint_mac(topology, self.mac_to_ip, dst_ip)
-            ], run)
+            if run.get("shadow_live_only"):
+                # Independent Shadow polling is telemetry, not a Dataset row.
+                flow_row_written = True
+            else:
+                flow_row_written = self._write_flow_feature_locked([
+                    now,
+                    dpid,
+                    src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                    protocol,
+                    stat.priority,
+                    packet_count,
+                    byte_count,
+                    packet_rate,
+                    byte_rate,
+                    duration_sec,
+                    byte_count / max(packet_count, 1),
+                    0, 0, 0, 0, 0.0, 0.0, 0, 0,
+                    float(protocol == 6), float(protocol == 17), float(protocol == 1),
+                    "switch_flow_stats", src_mac, dst_mac,
+                    resolve_endpoint_mac(topology, self.mac_to_ip, src_ip),
+                    resolve_endpoint_mac(topology, self.mac_to_ip, dst_ip)
+                ], run)
+
+            # Submit real interval deltas to Shadow; do not send a first-poll
+            # baseline or unsupported/incomplete flow observations.
+            try:
+                protocol_number = int(protocol)
+            except (TypeError, ValueError):
+                protocol_number = -1
+
+            if (
+                flow_row_written
+                and submit_flow_live is not None
+                and os.environ.get("SHADOW_API_LIVE") == "1"
+                and protocol_number in (1, 6, 17)
+                and src_ip
+                and dst_ip
+                and packet_delta > 0
+                and time_delta > 0
+            ):
+                try:
+                    if protocol_number == 1:
+                        destination_port = 0
+                    else:
+                        destination_port = int(dst_port)
+                        if not 1 <= destination_port <= 65535:
+                            raise ValueError("Invalid TCP/UDP destination port")
+
+                    protocol_name = {
+                        1: "icmp",
+                        6: "tcp",
+                        17: "udp",
+                    }[protocol_number]
+
+                    submit_flow_live({
+                        "run_id": run["run_id"],
+                        "observation_id": "%s_switch_%d_%s" % (
+                            run["run_id"], dpid, uuid.uuid4().hex
+                        ),
+                        "src_ip": str(src_ip),
+                        "dst_ip": str(dst_ip),
+                        "dst_port": destination_port,
+                        "protocol": protocol_name,
+                        "ip_proto": protocol_number,
+                        "packet_count": int(packet_delta),
+                        "byte_count": int(max(byte_delta, 0)),
+                        "packet_rate": float(packet_rate),
+                        "byte_rate": float(byte_rate),
+                        "duration_sec": float(max(time_delta, 0.001)),
+                        "switch_dpid": int(dpid),
+                        "priority": int(stat.priority),
+                    })
+                except (TypeError, ValueError) as exc:
+                    self.logger.debug(
+                        "Shadow FlowStats observation skipped: %s", exc
+                    )
+                except Exception:
+                    self.logger.exception(
+                        "Shadow FlowStats submission failed"
+                    )
     def _flush_packet_flow_windows_locked(self, run=None):
         """Flush windows while dataset_lock is already held."""
         for key, state in list(self.packet_flow_windows.items()):
