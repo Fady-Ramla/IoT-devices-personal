@@ -137,6 +137,26 @@ def _is_ngrok_url(url):
     return "ngrok" in host
 
 
+def _api_url_is_allowed(url):
+    """Require HTTPS except for an explicitly enabled loopback-only mock."""
+    if str(url).startswith("https://"):
+        return True
+    if os.environ.get("SHADOW_API_ALLOW_HTTP_LOCAL_MOCK") != "1":
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        return (
+            parsed.scheme == "http"
+            and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+            and parsed.port is not None
+            and parsed.path == "/analyze"
+            and not parsed.username
+            and not parsed.password
+        )
+    except ValueError:
+        return False
+
+
 def _request_headers(url, api_key):
     headers = {
         "Content-Type": "application/json",
@@ -365,7 +385,7 @@ def _send_payload(payload, api_key):
 
     url = _get_api_url()
 
-    if not url.startswith("https://"):
+    if not _api_url_is_allowed(url):
         error = "invalid_or_non_https_api_url"
         _set_response_state(error=error)
 
@@ -776,9 +796,9 @@ def submit_flow_live(flow):
 
     api_url = _get_api_url()
 
-    if not api_url.startswith("https://"):
+    if not _api_url_is_allowed(api_url):
         LOG.warning(
-            "SHADOW_API_LIVE HTTPS API URL missing or invalid; fail-open"
+            "SHADOW_API_LIVE HTTPS URL missing or local mock not explicitly enabled; fail-open"
         )
         return False
 
