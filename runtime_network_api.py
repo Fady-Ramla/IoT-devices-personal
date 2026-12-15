@@ -1588,6 +1588,9 @@ class RuntimeNetworkController(ControllerBase):
     @route("network_events", "/network/events", methods=["GET"])
     def network_events(self, req, **kwargs):
         events = list(self.network_event_store)
+        # Keep Web Track aligned with the dashboard's authoritative security
+        # action stream. Shadow-enforced actions carry the same request_id.
+        events.extend(self._firewall_action_events())
         topology = self._topology()
         topology_events = _call(topology, ["get_network_events"], []) if topology else []
         if isinstance(topology_events, list):
