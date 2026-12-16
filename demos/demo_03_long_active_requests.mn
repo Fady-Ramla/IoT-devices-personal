@@ -1,3 +1,1 @@
-# Long-running concurrent requests from employee h21 to the Web/API VIP.
-# Run inside Mininet CLI: source /home/ubuntu/demo_cases/demo_03_long_active_requests.mn
-h21 sh -c 'mkdir -p /tmp/demo03; for i in 1 2 3 4 5 6 7 8; do (while true; do curl -sS --connect-timeout 3 --max-time 55 http://10.10.20.100:5000/health >> /tmp/demo03/request_$i.log 2>&1; sleep 2; done) & done; echo "Started 8 long-running request loops from h21; stop with: h21 pkill -f demo03"'
+h21 sh -c 'mkdir -p /tmp/demo03; python3 -c '\''import socket,time; sockets=[]; target=("10.10.20.100",5000); [sockets.append(socket.create_connection(target,timeout=5)) for _ in range(5)]; print("OPEN_CONNECTIONS",len(sockets),flush=True); time.sleep(60); [s.close() for s in sockets]'\'' > /tmp/demo03/active_connections.log 2>&1 & echo "Started 5 long-lived connections from h21; they remain open for 60 seconds; stop with: h21 pkill -f active_connections"'
