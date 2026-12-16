@@ -1129,11 +1129,18 @@ class TopologyMonitor(app_manager.RyuApp):
         # Policy-denied SSH is audited above but is not mixed into unrelated
         # packet-in training windows. No PacketOut is emitted here.
         collector = app_manager.lookup_service_brick("TrafficMonitorMerged")
-        if collector is not None:
+        if collector is not None and not getattr(
+                msg, "_secureiot_tm_forwarding_reentry", False):
             try:
                 collector.packet_in_handler(EventPacketInObserved(msg))
             except Exception:
                 self.logger.exception("Packet-In telemetry collector failed")
+
+        # TrafficMonitorMerged may coordinate the forwarding pass by
+        # re-entering this handler. The packet has already been handled by
+        # this forwarding owner in that case, so do not emit it twice.
+        if getattr(msg, "_secureiot_tm_forwarded", False):
+            return
 
         # A forwarding flow may mirror a copy to the controller while its
         # normal output action already delivers the original packet. The

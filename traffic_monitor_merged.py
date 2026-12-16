@@ -1157,11 +1157,11 @@ class TrafficMonitorMerged(
         )
 
         self.logger.info(
-            "TrafficMonitor forwarding: OBSERVATION ONLY"
+            "TrafficMonitor forwarding: COORDINATED FALLBACK"
         )
 
         self.logger.info(
-            "TrafficMonitor PacketOut forwarding: DISABLED"
+            "TrafficMonitor PacketOut forwarding: ENABLED; deduplicated"
         )
 
         self.logger.info(
@@ -2735,15 +2735,20 @@ class TrafficMonitorMerged(
             arp_operation
         ], packet_run)
 
-        # This telemetry-only aggregation complements switch FlowStats; it
-        # never emits PacketOut or installs a flow. Each window retains the
-        # run object captured at PacketIn entry, preventing cross-run labels.
+        # This aggregation complements switch FlowStats. Forwarding is
+        # coordinated through TopologyMonitor below; this app never emits an
+        # independent PacketOut or installs a competing forwarding flow.
         if packet_run is not None and ipv4_pkt is not None:
             self._update_packet_flow_window(
                 packet_timestamp, packet_run, dpid, src_ip, dst_ip,
                 src_port, dst_port, protocol, packet_length, tcp_flags,
                 src_mac, dst_mac
             )
+
+        # Forward normal table-miss PacketIns through the single forwarding
+        # owner. Action-generated mirror copies are telemetry-only: forwarding
+        # them again is the source of the ICMP DUP problem.
+        self._forward_packet(datapath, msg, in_port, dst_mac)
 
         # -----------------------------------------------------
         # New hosts start as UNTRUSTED.
@@ -2808,12 +2813,39 @@ class TrafficMonitorMerged(
         dst_mac
     ):
 
-        self._observe_forwarding_event(
-            datapath=datapath,
-            msg=msg,
-            in_port=in_port,
-            dst_mac=dst_mac
-        )
+        reason = getattr(msg, "reason", None)
+        if reason == datapath.ofproto.OFPR_ACTION:
+            self.logger.debug(
+                "Skipping forwarding for action-generated mirror on s%d",
+                datapath.id,
+            )
+            return
+
+        if getattr(msg, "_secureiot_tm_forwarded", False):
+            return
+
+        topology = self._get_topology_monitor()
+        if topology is None:
+            self.logger.warning(
+                "Cannot coordinate forwarding on s%d: TopologyMonitor unavailable",
+                datapath.id,
+            )
+            return
+
+        # TopologyMonitor remains the only component that builds VLAN-aware
+        # actions, CLFF forwarding, and path flows. The re-entry marker makes
+        # this a coordinated fallback rather than two independent PacketOuts.
+        try:
+            setattr(msg, "_secureiot_tm_forwarding_reentry", True)
+            topology.packet_in_handler(
+                type("PacketInEvent", (), {"msg": msg})()
+            )
+            setattr(msg, "_secureiot_tm_forwarded", True)
+        finally:
+            try:
+                delattr(msg, "_secureiot_tm_forwarding_reentry")
+            except AttributeError:
+                pass
     def _is_broadcast_or_multicast(
         self,
         dst_mac
