@@ -1,0 +1,5 @@
+# Attack from SSH primary server h4 -> employee h21
+# Service port: SSH frontend/backend 2222
+# Run inside Mininet CLI:
+# source /home/ubuntu/demo_cases/demo_05d_attack_from_ssh_server_h4.mn
+attack h4 syn_flood h21 2222 20 5

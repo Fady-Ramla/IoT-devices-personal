@@ -1,0 +1,3 @@
+# Attack source: IoT host h5 -> primary server h2:5000
+# Run inside Mininet CLI: source /home/ubuntu/demo_cases/demo_04_attack_from_host.mn
+attack h5 syn_flood h2 5000 20 5

@@ -1,0 +1,5 @@
+# Attack from DNS primary server h1 -> employee h21
+# Service port: DNS 53
+# Run inside Mininet CLI:
+# source /home/ubuntu/demo_cases/demo_05a_attack_from_dns_server_h1.mn
+attack h1 syn_flood h21 53 20 5

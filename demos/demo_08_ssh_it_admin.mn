@@ -1,0 +1,5 @@
+# SSH demo through the load-balancer frontend h38:2222.
+# Set credentials before running, then run inside Mininet CLI:
+# source /home/ubuntu/demo_cases/demo_08_ssh_it_admin.mn
+h36 sh -c 'if command -v sshpass >/dev/null 2>&1 && [ -n "$SECUREIOT_SSH_PASSWORD" ]; then sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 "$SECUREIOT_SSH_USERNAME@10.10.20.100" "echo SSH_OK_FROM_h36; hostname"; else echo "Set SECUREIOT_SSH_USERNAME and SECUREIOT_SSH_PASSWORD and install sshpass for automatic login."; fi'
+h37 sh -c 'if command -v sshpass >/dev/null 2>&1 && [ -n "$SECUREIOT_SSH_PASSWORD" ]; then sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 "$SECUREIOT_SSH_USERNAME@10.10.20.100" "echo SSH_OK_FROM_h37; hostname"; else echo "Set SECUREIOT_SSH_USERNAME and SECUREIOT_SSH_PASSWORD and install sshpass for automatic login."; fi'

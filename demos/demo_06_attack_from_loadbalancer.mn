@@ -1,0 +1,3 @@
+# Attack source: load balancer h38 -> primary server h2:5000
+# Run inside Mininet CLI: source /home/ubuntu/demo_cases/demo_06_attack_from_loadbalancer.mn
+attack h38 syn_flood h2 5000 20 5

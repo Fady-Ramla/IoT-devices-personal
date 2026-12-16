@@ -1,0 +1,3 @@
+# Employee h21 <-> Employee h22
+# Run inside Mininet CLI: source /home/ubuntu/demo_cases/demo_02_employee_to_employee.mn
+h21 sh -c 'echo "=== h21 -> h22 ==="; ping -c 20 -i 0.5 10.10.50.22'

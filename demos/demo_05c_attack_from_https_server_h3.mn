@@ -1,0 +1,5 @@
+# Attack from HTTPS primary server h3 -> employee h21
+# Service port: HTTPS 443
+# Run inside Mininet CLI:
+# source /home/ubuntu/demo_cases/demo_05c_attack_from_https_server_h3.mn
+attack h3 syn_flood h21 443 20 5

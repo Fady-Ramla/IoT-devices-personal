@@ -1,0 +1,3 @@
+# Employee h21 -> Load Balancer VIP -> Web/API service
+# Run inside Mininet CLI: source /home/ubuntu/demo_cases/demo_01_employee_to_server.mn
+h21 sh -c 'echo "=== h21 -> h38:5000 (VIP) ==="; curl -sS --connect-timeout 3 --max-time 10 http://10.10.20.100:5000/; echo; echo "=== h21 -> h2:5000 (primary backend) ==="; curl -sS --connect-timeout 3 --max-time 10 http://10.10.20.2:5000/; echo'
