@@ -1135,6 +1135,17 @@ class TopologyMonitor(app_manager.RyuApp):
             except Exception:
                 self.logger.exception("Packet-In telemetry collector failed")
 
+        # A forwarding flow may mirror a copy to the controller while its
+        # normal output action already delivers the original packet. The
+        # mirrored copy is telemetry-only; forwarding it again here duplicates
+        # the packet at the destination and can produce apparent ICMP DUPs.
+        # Policy/audit handling above still sees the packet, but action-generated
+        # mirrors must not be routed again.
+        if (PACKETIN_COLLECTION_MIRROR
+                and getattr(msg, "reason", None)
+                == datapath.ofproto.OFPR_ACTION):
+            return
+
         src_mac = eth_pkt.src
         dst_mac = eth_pkt.dst
 
