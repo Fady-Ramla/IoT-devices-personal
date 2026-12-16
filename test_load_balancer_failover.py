@@ -199,6 +199,27 @@ class LoadBalancerFailoverTests(unittest.TestCase):
             self.assertEqual(stats["failed_backends"], [])
             self.assertEqual(stats["recovery_events"], 1)
 
+    def test_health_sweep_marks_backend_healthy_after_automatic_recovery_probe(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            stats_file = str(Path(temp_dir) / "lb-stats.json")
+            lb = self.make_lb(stats_file)
+            primary, backup = lb.backends
+            outcomes = iter([False, True, True, True])
+            lb.healthy = lambda _backend: next(outcomes)
+
+            self.assertEqual(lb.refresh_health_state(), [backup])
+            failed_stats = self.read_stats(stats_file)
+            self.assertEqual(failed_stats["healthy_backends"], ["10.0.0.8:5000"])
+            self.assertEqual(failed_stats["failed_backends"], ["10.0.0.2:5000"])
+
+            self.assertEqual(lb.refresh_health_state(), [primary, backup])
+            recovered_stats = self.read_stats(stats_file)
+            self.assertEqual(recovered_stats["healthy_backends"], [
+                "10.0.0.2:5000", "10.0.0.8:5000",
+            ])
+            self.assertEqual(recovered_stats["failed_backends"], [])
+            self.assertEqual(recovered_stats["recovery_events"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

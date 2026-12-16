@@ -19,12 +19,13 @@ def probe_query(name="https.lab"):
 
 class DnsLoadBalancer:
     def __init__(self, listen_host, listen_port, backends, health_timeout=1.0,
-                 forward_timeout=3.0):
+                 forward_timeout=3.0, health_interval=2.0):
         self.listen_host = listen_host
         self.listen_port = int(listen_port)
         self.backends = list(backends)
         self.health_timeout = float(health_timeout)
         self.forward_timeout = float(forward_timeout)
+        self.health_interval = max(0.1, float(health_interval))
         self.stats_file = os.environ.get("SECUREIOT_LB_STATS_FILE", DEFAULT_STATS)
         self.lock = threading.Lock()
         self._heartbeat_stop = threading.Event()
@@ -91,6 +92,32 @@ class DnsLoadBalancer:
         finally:
             sock.close()
 
+    def refresh_health_state(self):
+        """Probe every backend and publish current health, including recoveries."""
+        healthy = [backend for backend in self.backends if self.health_check(backend)]
+        self.record_health_state(healthy)
+        self.set_stats(
+            healthy_backends=[f"{host}:{port}" for host, port in healthy],
+            health_checks_performed=True,
+            last_health_check=time.time(),
+        )
+        return healthy
+
+    def _health_monitor_loop(self):
+        while not self._heartbeat_stop.wait(self.health_interval):
+            try:
+                healthy = self.refresh_health_state()
+                failed = [backend for backend in self.backends if backend not in healthy]
+                print(
+                    "DNS_HEALTH_CHECK healthy=%s failed=%s" % (
+                        ",".join(f"{host}:{port}" for host, port in healthy) or "none",
+                        ",".join(f"{host}:{port}" for host, port in failed) or "none",
+                    ),
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"DNS_HEALTH_CHECK_ERROR error={exc}", flush=True)
+
     def record_health_state(self, healthy):
         """Record backend transitions separately from per-request failovers."""
         healthy_ids = {f"{host}:{port}" for host, port in healthy}
@@ -111,13 +138,7 @@ class DnsLoadBalancer:
         self.write_stats()
 
     def choose_backend(self):
-        healthy = [backend for backend in self.backends if self.health_check(backend)]
-        self.record_health_state(healthy)
-        self.set_stats(
-            healthy_backends=[f"{host}:{port}" for host, port in healthy],
-            health_checks_performed=True,
-            last_health_check=time.time(),
-        )
+        healthy = self.refresh_health_state()
         if not healthy:
             return None, False
         primary = self.backends[0]
@@ -178,8 +199,19 @@ class DnsLoadBalancer:
     def serve_forever(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Probe all backends before opening the DNS frontend to clients.
+        healthy = self.refresh_health_state()
+        failed = [backend for backend in self.backends if backend not in healthy]
+        print(
+            "DNS_STARTUP_HEALTH_CHECK healthy=%s failed=%s" % (
+                ",".join(f"{host}:{port}" for host, port in healthy) or "none",
+                ",".join(f"{host}:{port}" for host, port in failed) or "none",
+            ),
+            flush=True,
+        )
         server.bind((self.listen_host, self.listen_port))
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+        threading.Thread(target=self._health_monitor_loop, daemon=True).start()
         print(
             f"DNS_LOAD_BALANCER_READY listen={self.listen_host}:{self.listen_port} "
             f"stats_file={self.stats_file}", flush=True
@@ -211,6 +243,8 @@ def main():
     parser.add_argument("--backends", required=True)
     parser.add_argument("--health-timeout", type=float, default=1.0)
     parser.add_argument("--forward-timeout", type=float, default=3.0)
+    parser.add_argument("--health-interval", type=float, default=2.0,
+                        help="seconds between automatic backend health sweeps")
     args = parser.parse_args()
     DnsLoadBalancer(
         args.listen_host,
@@ -218,6 +252,7 @@ def main():
         parse_backends(args.backends),
         health_timeout=args.health_timeout,
         forward_timeout=args.forward_timeout,
+        health_interval=args.health_interval,
     ).serve_forever()
 
 

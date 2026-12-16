@@ -63,11 +63,13 @@ def forward_dns(query, client_address, client_socket, pool, timeout=1.0):
 
 class TcpLoadBalancer:
     def __init__(self, listen_host, listen_port, backends, health_timeout=1.0,
-                 strategy="round-robin", idle_timeout=30.0):
+                 strategy="round-robin", idle_timeout=30.0,
+                 health_interval=2.0):
         self.listen_host = listen_host
         self.listen_port = int(listen_port)
         self.backends = list(backends)
         self.health_timeout = float(health_timeout)
+        self.health_interval = max(0.1, float(health_interval))
         if strategy not in ("round-robin", "primary-backup"):
             raise ValueError("strategy must be round-robin or primary-backup")
         self.strategy = strategy
@@ -172,6 +174,36 @@ class TcpLoadBalancer:
             self.stats["failed_backends"] = failed
         self.write_stats()
 
+    def refresh_health_state(self):
+        """Probe every backend and publish current health, including recoveries."""
+        healthy = [backend for backend in self.backends if self.healthy(backend)]
+        self.record_health_state(healthy)
+        with self.lock:
+            self.stats["healthy_backends"] = [
+                f"{host}:{port}" for host, port in healthy
+            ]
+            self.stats["health_checks_performed"] = True
+            self.stats["last_health_check"] = time.time()
+        self.write_stats()
+        return healthy
+
+    def _health_monitor_loop(self):
+        while not self._heartbeat_stop.wait(self.health_interval):
+            try:
+                healthy = self.refresh_health_state()
+                failed = [backend for backend in self.backends if backend not in healthy]
+                print(
+                    "LB_HEALTH_CHECK listen_port=%s healthy=%s failed=%s" % (
+                        self.listen_port,
+                        ",".join(f"{host}:{port}" for host, port in healthy) or "none",
+                        ",".join(f"{host}:{port}" for host, port in failed) or "none",
+                    ),
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"LB_HEALTH_CHECK_ERROR listen_port={self.listen_port} error={exc}",
+                      flush=True)
+
     def choose_backend(self):
         with self.lock:
             if not self.backends:
@@ -182,13 +214,8 @@ class TcpLoadBalancer:
             else:
                 ordered = self.backends[self.next_backend:] + self.backends[:self.next_backend]
                 self.next_backend = (self.next_backend + 1) % len(self.backends)
-        healthy = [backend for backend in ordered if self.healthy(backend)]
-        self.record_health_state(healthy)
-        with self.lock:
-            self.stats["healthy_backends"] = [f"{host}:{port}" for host, port in healthy]
-            self.stats["health_checks_performed"] = True
-            self.stats["last_health_check"] = time.time()
-        self.write_stats()
+        healthy_set = set(self.refresh_health_state())
+        healthy = [backend for backend in ordered if backend in healthy_set]
         for backend in ordered:
             if backend in healthy:
                 if self.strategy == "primary-backup":
@@ -268,9 +295,21 @@ class TcpLoadBalancer:
     def serve_forever(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Probe all backends before opening the frontend to clients.
+        healthy = self.refresh_health_state()
+        failed = [backend for backend in self.backends if backend not in healthy]
+        print(
+            "LB_STARTUP_HEALTH_CHECK listen_port=%s healthy=%s failed=%s" % (
+                self.listen_port,
+                ",".join(f"{host}:{port}" for host, port in healthy) or "none",
+                ",".join(f"{host}:{port}" for host, port in failed) or "none",
+            ),
+            flush=True,
+        )
         server.bind((self.listen_host, self.listen_port))
         server.listen(128)
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+        threading.Thread(target=self._health_monitor_loop, daemon=True).start()
         print(f"LOAD_BALANCER_READY listen={self.listen_host}:{self.listen_port} stats_file={self.stats_file}", flush=True)
         try:
             while True:
@@ -287,6 +326,7 @@ class TcpLoadBalancer:
             except OSError:
                 pass
 
+
 def parse_backends(value):
     return [(host, int(port)) for host, port in (item.rsplit(":", 1) for item in value.split(","))]
 
@@ -299,10 +339,13 @@ def main():
                         default="round-robin")
     parser.add_argument("--idle-timeout", type=float, default=30.0,
                         help="seconds without traffic before closing a relay; 0 disables")
+    parser.add_argument("--health-interval", type=float, default=2.0,
+                        help="seconds between automatic backend health sweeps")
     args = parser.parse_args()
     TcpLoadBalancer(
         args.listen_host, args.listen_port, parse_backends(args.backends),
         strategy=args.strategy, idle_timeout=args.idle_timeout,
+        health_interval=args.health_interval,
     ).serve_forever()
 
 if __name__ == "__main__":

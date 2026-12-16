@@ -1,4 +1,6 @@
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -63,6 +65,28 @@ class DnsLoadBalancerTimeoutTests(unittest.TestCase):
         )
         self.assertEqual(lb.health_timeout, 0.5)
         self.assertEqual(lb.forward_timeout, 4.0)
+
+    def test_health_sweep_marks_failure_and_automatically_recovers_backend(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lb = self.make_lb()
+            lb.stats_file = str(Path(temp_dir) / "dns-lb-stats.json")
+            primary, backup = lb.backends
+            outcomes = iter([False, True, True, True])
+            lb.health_check = lambda _backend: next(outcomes)
+
+            self.assertEqual(lb.refresh_health_state(), [backup])
+            failed_stats = json.loads(Path(lb.stats_file).read_text())
+            self.assertEqual(failed_stats["healthy_backends"], ["10.0.0.17:53"])
+            self.assertEqual(failed_stats["failed_backends"], ["10.0.0.2:53"])
+            self.assertEqual(failed_stats["active_failures"], 1)
+
+            self.assertEqual(lb.refresh_health_state(), [primary, backup])
+            recovered_stats = json.loads(Path(lb.stats_file).read_text())
+            self.assertEqual(recovered_stats["healthy_backends"], [
+                "10.0.0.2:53", "10.0.0.17:53",
+            ])
+            self.assertEqual(recovered_stats["failed_backends"], [])
+            self.assertEqual(recovered_stats["recovery_events"], 1)
 
 
 if __name__ == "__main__":
