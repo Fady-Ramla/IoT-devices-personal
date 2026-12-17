@@ -9,7 +9,6 @@ source ./demos/<demo-file>.mn
 ## السيناريوهات
 
 1. `demo_01_employee_to_server.mn` — `h21` إلى VIP `10.10.20.100:5000` ثم backend `h2`.
-2. `demo_02_employee_to_employee.mn` — ping من `h21` إلى `h22`.
 3. `demo_03_long_active_requests.mn` — خمسة اتصالات TCP خاملة من `h21` إلى VIP `10.10.20.100:5000` لمدة 60 ثانية.
 4. `demo_04_attack_from_host.mn` — SYN flood محدود من `h5` إلى `h2:5000`.
 5. تجارب من الـprimary servers إلى خوادم الـbackup المقابلة:

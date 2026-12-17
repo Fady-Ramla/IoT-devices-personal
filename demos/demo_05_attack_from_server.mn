@@ -1,3 +1,0 @@
-# Attack source: primary server h2 -> employee h21
-# Run inside Mininet CLI: source /home/ubuntu/demo_cases/demo_05_attack_from_server.mn
-attack h2 syn_flood h21 5000 20 5
