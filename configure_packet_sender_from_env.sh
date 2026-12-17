@@ -14,17 +14,26 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 
 get_env() {
-  local key="$1" value
-  value="$(awk -v key="$key" '
-    $0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "=" {
-      sub(/^[[:space:]]*(export[[:space:]]+)?/, "", $0)
-      sub("^[^=]+=", "", $0)
-      gsub(/^['\"]|['\"]$/, "", $0)
-      print $0
-      exit
-    }
-  ' "$ENV_FILE")"
-  printf '%s' "$value"
+  python3 - "$ENV_FILE" "$1" <<'PY'
+from pathlib import Path
+import sys
+
+path, wanted = sys.argv[1:]
+for raw in Path(path).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if line.startswith("export "):
+        line = line[7:].lstrip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    name, value = line.split("=", 1)
+    if name.strip() != wanted:
+        continue
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        value = value[1:-1]
+    print(value)
+    break
+PY
 }
 
 enabled="$(get_env SECUREIOT_PACKET_SENDER_ENABLED)"
