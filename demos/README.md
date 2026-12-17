@@ -14,7 +14,7 @@ source ./demos/<demo-file>.mn
 4. `demo_04_attack_from_host.mn` — SYN flood محدود من `h5` إلى `h2:5000`.
 5. تجارب الخوادم إلى `h21`:
    - `demo_05a_attack_from_dns_server_h1.mn` — 50 TCP SYN من `h1` إلى `h21:5000`، بفاصل 100ms.
-   - `demo_05b_attack_from_web_server_h2.mn` — 5 UDP packets من `h2` إلى `h21:5000`، بفاصل 200ms.
+   - `demo_05b_attack_from_web_server_h2.mn` — 5 TCP SYN packets من `h2` إلى `h21:5000`، بفاصل 200ms. ده اختبار SYN وليس اتصال TCP مكتملًا؛ سياسة الـgateway الحالية تسقط المسار من VLAN 20 إلى VLAN 50.
    - `demo_05c_attack_from_https_server_h3.mn` — Nmap SYN scan للمنافذ `1–1024` على `h21`، بمهلة قصوى 60 ثانية.
    - `demo_05d_attack_from_ssh_server_h4.mn` — 30 محاولة POST بكلمة مرور خاطئة من `h4` إلى صفحة تسجيل الدخول على `h2:5000`، بمعدل محاولة تقريبًا كل ثانية.
 6. `demo_06_attack_from_loadbalancer.mn` — 30 محاولة POST بكلمة مرور خاطئة من `h38` إلى صفحة تسجيل الدخول على `h2:5000`.
