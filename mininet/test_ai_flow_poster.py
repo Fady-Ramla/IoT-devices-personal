@@ -32,8 +32,7 @@ FEATURES = [
 ]
 CONTEXT = ("run_id", "observation_id", "timestamp", "switch_dpid",
            "src_ip", "dst_ip", "src_mac", "dst_mac",
-           "src_endpoint_mac", "dst_endpoint_mac",
-           "mac_observations", "mac_observations_truncated")
+           )
 
 
 def load_subject():
@@ -172,10 +171,11 @@ class AIFlowPosterTest(unittest.TestCase):
         self.assertEqual(len(payload["features"]), 22)
         self.assertEqual(set(payload["context"]), set(CONTEXT))
         self.assertEqual(payload["context"]["src_mac"], "sample")
-        self.assertEqual(payload["context"]["src_endpoint_mac"], "sample")
-        self.assertEqual(payload["context"]["dst_endpoint_mac"], "sample")
-        self.assertEqual(len(payload["context"]["mac_observations"]), 1)
-        self.assertFalse(payload["context"]["mac_observations_truncated"])
+        self.assertEqual(payload["context"]["dst_mac"], "sample")
+        self.assertNotIn("src_endpoint_mac", payload["context"])
+        self.assertNotIn("dst_endpoint_mac", payload["context"])
+        self.assertNotIn("mac_observations", payload["context"])
+        self.assertNotIn("mac_observations_truncated", payload["context"])
 
     def test_missing_ambiguous_ports_match_dataset_zero_encoding(self):
         _, build_payload = load_subject()
@@ -228,11 +228,9 @@ class AIFlowPosterTest(unittest.TestCase):
         payload_context = subject.ai_flow_poster.payloads[0]["context"]
         self.assertEqual(payload_context["src_mac"], "aa:bb:cc:dd:ee:01")
         self.assertEqual(payload_context["dst_mac"], "02:10:00:00:00:01")
-        self.assertEqual(payload_context["src_endpoint_mac"], "00:00:00:00:00:06")
-        self.assertEqual(payload_context["dst_endpoint_mac"], "00:00:00:00:00:03")
-        self.assertEqual(payload_context["mac_observations"],
-                         [{"switch_dpid": 4, "src_mac": "aa:bb:cc:dd:ee:01",
-                           "dst_mac": "02:10:00:00:00:01"}])
+        self.assertNotIn("src_endpoint_mac", payload_context)
+        self.assertNotIn("dst_endpoint_mac", payload_context)
+        self.assertNotIn("mac_observations", payload_context)
         row[25] = "switch_flow_stats"
         self.assertTrue(subject._write_flow_feature_locked(row, run))
         self.assertEqual(len(subject.flow_writer.rows), 2)

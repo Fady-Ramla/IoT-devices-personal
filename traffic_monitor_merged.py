@@ -221,8 +221,7 @@ AI_CONTINUOUS_MAX_WINDOWS = 4096
 AI_FEATURE_FIELDS = FLOW_HEADER[6:28]
 AI_CONTEXT_FIELDS = ("run_id", "observation_id", "timestamp", "switch_dpid",
                      "src_ip", "dst_ip", "src_mac", "dst_mac",
-                     "src_endpoint_mac", "dst_endpoint_mac",
-                     "mac_observations", "mac_observations_truncated")
+                     )
 
 
 def resolve_endpoint_mac(topology, local_mac_to_ip, ip):
@@ -289,8 +288,6 @@ def build_ai_flow_payload(record):
         except (TypeError, ValueError, OverflowError):
             features[field] = 0
     context = {name: record.get(name, "") for name in AI_CONTEXT_FIELDS}
-    context["mac_observations"] = record.get("mac_observations", [])
-    context["mac_observations_truncated"] = bool(record.get("mac_observations_truncated", False))
     return {"features": features, "context": context}
 
 
