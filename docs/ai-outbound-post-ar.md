@@ -62,6 +62,8 @@ python3 mininet/mock_ai_receiver.py --port 5001
 
 ```bash
 SECUREIOT_AI_API_URL=http://127.0.0.1:5001/predict
+SECUREIOT_AI_CONTINUOUS=1
+SECUREIOT_PACKETIN_COLLECTION_MIRROR=1
 ```
 
 على سبيل المثال:
@@ -72,12 +74,16 @@ sudo env \
   SECUREIOT_ACTIVE_RUN_FILE="$PILOT_DIR/active_run.json" \
   SECUREIOT_RAW_DATA_ROOT="$PILOT_DIR/raw" \
   SECUREIOT_AI_API_URL=http://127.0.0.1:5001/predict \
+  SECUREIOT_AI_CONTINUOUS=1 \
+  SECUREIOT_PACKETIN_COLLECTION_MIRROR=1 \
   /home/fady/.pyenv/versions/3.8.20/bin/ryu-manager \
   --ofp-tcp-listen-port 6633 --observe-links \
   traffic_monitor_merged topology_monitor
 ```
 
-بعد تشغيل Mininet وبدء تسجيل تجربة عادية، يرسل Ryu كل صف `packetin_window` عند إغلاق نافذته (كل نحو 10 ثوانٍ) إلى المستقبل. راقب سجل `mock_ai_receiver.py` للتأكد من وصول `features` و`context`، وقارن `observation_id` وMAC مع ملف CSV.
+مع `SECUREIOT_AI_CONTINUOUS=1`، يرسل Ryu نوافذ الترافيك IPv4/TCP/UDP/ICMP المعتادة إلى المستقبل بعد انتهاء نافذة التجميع (10 ثوانٍ) حتى من دون تشغيل `normal`؛ لذلك يمكن استخدام طلب `curl` من جهاز IoT أثناء تشغيل Ryu وMininet. يجب أن يكون Mirror PacketIn مفعّلًا كي تصل نسخ الترافيك إلى المراقب. راقب سجل `mock_ai_receiver.py` لرؤية `features` و`context`.
+
+الوضع المستمر اختياري وافتراضيًا متوقف. لا ينشئ CSV ولا يغيّر `active_run.json` أو دورة حياة الـ dataset، ويستخدم `run_id` مستقلًا طوال تشغيل Ryu مع `observation_id` متزايد. عند تشغيل `normal` أو أي dataset run، له الأولوية ويظل السلوك الحالي كما هو: كتابة CSV أولًا ثم إرسال JSON. لا يقرأ النظام استجابة AI ولا يطبق منها قرارات أمنية.
 
 ## إعدادات الإرسال
 
@@ -85,5 +91,7 @@ sudo env \
 - `SECUREIOT_AI_API_TOKEN`: اختياري؛ إن وُجد يرسل `Authorization: Bearer ...`. لا تضع السر داخل Git أو سطر أوامر محفوظ في سجل مشترك.
 - `SECUREIOT_AI_POST_TIMEOUT`: مهلة الطلب بالثواني؛ الافتراضي 2، والحد الأعلى 10.
 - `SECUREIOT_AI_QUEUE_SIZE`: حد الطابور؛ الافتراضي 1000. إذا امتلأ، يسجل Ryu تحذيرًا ويتجاهل الإرسال الزائد بدل تعليق معالجة الشبكة.
+- `SECUREIOT_AI_CONTINUOUS`: اضبطه على `1` لتفعيل الإرسال المستمر من دون dataset run؛ الافتراضي `0`.
+- `SECUREIOT_PACKETIN_COLLECTION_MIRROR`: اضبطه على `1` لنسخ الترافيك إلى Ryu. اترك `SHADOW_ENFORCE=0` أثناء اختبار AI المحلي.
 
 لما تصبح API البعيدة جاهزة، غيّر `SECUREIOT_AI_API_URL` إلى عنوان HTTPS العام مع المسار الصحيح. لو تستخدم ngrok، شغّل نفقه على جهاز خدمة الاستقبال، وليس على جهاز Ryu لمجرد إرسال الطلب. تحقق من حماية API قبل إرسال بيانات فعلية.

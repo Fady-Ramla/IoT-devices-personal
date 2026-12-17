@@ -90,7 +90,7 @@ class CapturingPoster:
         return True
 
 
-def load_flow_writer():
+def load_flow_writer(continuous_enabled=False):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     monitor = next(node for node in tree.body
                    if isinstance(node, ast.ClassDef)
@@ -119,7 +119,11 @@ def load_flow_writer():
                 ]))], decorator_list=[]),
               ast.ClassDef(name="Harness", bases=[], keywords=[],
                            body=[method], decorator_list=[])], type_ignores=[]))
-    namespace = {"FLOW_HEADER": FLOW_HEADER, "CSV_FLUSH_EVERY": 50}
+    namespace = {
+        "FLOW_HEADER": FLOW_HEADER,
+        "CSV_FLUSH_EVERY": 50,
+        "AI_CONTINUOUS_ENABLED": continuous_enabled,
+    }
     exec(compile(module, str(SOURCE), "exec"), namespace)
     return namespace["Harness"]
 
@@ -265,6 +269,68 @@ class AIFlowPosterTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_continuous_ai_posts_same_schema_without_dataset_csv(self):
+        Harness = load_flow_writer(continuous_enabled=True)
+        subject = Harness()
+        continuous_run = {
+            "run_id": "continuous-session-uuid", "generation": 0,
+            "state": "active", "flow_observation_sequence": 0,
+            "continuous_ai_only": True,
+        }
+        subject.dataset_run = None
+        subject.ai_continuous_run = continuous_run
+        subject.dataset_closed = False
+        subject.dataset_lock = NoopLock()
+        subject.csv_lock = NoopLock()
+        subject.flow_writer = CapturingWriter()
+        subject.flow_rows_since_flush = 0
+        subject.ai_flow_poster = CapturingPoster()
+        subject.packet_flow_mac_observations = {}
+        row = [0] * (len(FLOW_HEADER) - 2)
+        row[0:7] = [123.5, 4, "10.10.10.5", "10.10.20.2", 51514, 5000, "tcp"]
+        row[8:10] = [2, 200]
+        row[25] = "packetin_window"
+
+        self.assertTrue(subject._write_flow_feature_locked(row, continuous_run))
+        self.assertTrue(subject._write_flow_feature_locked(row, continuous_run))
+        self.assertEqual(subject.flow_writer.rows, [])
+        self.assertEqual(len(subject.ai_flow_poster.payloads), 2)
+        first, second = [item["context"] for item in subject.ai_flow_poster.payloads]
+        self.assertEqual(first["run_id"], continuous_run["run_id"])
+        self.assertEqual(first["observation_id"], "continuous-session-uuid_flow_00000001")
+        self.assertEqual(second["observation_id"], "continuous-session-uuid_flow_00000002")
+        self.assertEqual(set(subject.ai_flow_poster.payloads[0]), {"features", "context"})
+        self.assertEqual(len(subject.ai_flow_poster.payloads[0]["features"]), 22)
+        self.assertEqual(subject.ai_flow_poster.payloads[0]["features"]["packet_count"], 2)
+
+    def test_continuous_ai_is_default_off_and_dataset_run_has_precedence(self):
+        Harness = load_flow_writer(continuous_enabled=False)
+        subject = Harness()
+        continuous_run = {
+            "run_id": "continuous-session-uuid", "generation": 0,
+            "state": "active", "flow_observation_sequence": 0,
+            "continuous_ai_only": True,
+        }
+        subject.dataset_run = None
+        subject.ai_continuous_run = continuous_run
+        subject.dataset_closed = False
+        subject.ai_flow_poster = CapturingPoster()
+        subject.packet_flow_mac_observations = {}
+        row = [0] * (len(FLOW_HEADER) - 2)
+        row[25] = "packetin_window"
+        self.assertFalse(subject._write_flow_feature_locked(row, continuous_run))
+        self.assertEqual(subject.ai_flow_poster.payloads, [])
+
+        Harness = load_flow_writer(continuous_enabled=True)
+        subject = Harness()
+        subject.ai_continuous_run = continuous_run
+        subject.dataset_run = {"run_id": "dataset-run", "state": "active"}
+        subject.dataset_closed = False
+        subject.ai_flow_poster = CapturingPoster()
+        subject.packet_flow_mac_observations = {}
+        self.assertFalse(subject._write_flow_feature_locked(row, continuous_run))
+        self.assertEqual(subject.ai_flow_poster.payloads, [])
 
 
 if __name__ == "__main__":

@@ -48,7 +48,10 @@ for number, raw in enumerate(env_file.read_text(encoding="utf-8").splitlines(), 
 # Public endpoint URLs are configuration, not processes started by this script.
 # The Web API ngrok tunnel must remain running separately and forward to :8080.
 runtime_env["SECUREIOT_WEB_API_URL"] = "https://squall-wildfowl-unlaced.ngrok-free.dev"
-runtime_env["SECUREIOT_AI_API_URL"] = "https://ceramics-hunger-unusable.ngrok-free.dev/predict"
+runtime_env.setdefault(
+    "SECUREIOT_AI_API_URL",
+    "https://ceramics-hunger-unusable.ngrok-free.dev/predict",
+)
 
 # Mirror PacketIn-window flow observations to the configured collection path.
 runtime_env["SECUREIOT_PACKETIN_COLLECTION_MIRROR"] = "1"
@@ -64,7 +67,8 @@ runtime_env["SHADOW_API_KEY"] = (
 requested_shadow_settings = {
     "SHADOW_API_LIVE": "1",
     "SHADOW_API_CONTINUOUS": "1",
-    "SHADOW_ENFORCE": "1",
+    # Keep enforcement opt-in; .env can explicitly set it to 1 when intended.
+    "SHADOW_ENFORCE": runtime_env.get("SHADOW_ENFORCE", "0"),
     "SHADOW_AUTO_UNBLOCK": "0",
     "SHADOW_ENFORCEMENT_IPS": "",
     "SHADOW_ENFORCEMENT_VLANS": "10,20,30,40,50",
@@ -111,7 +115,11 @@ if runtime_env.get("SECUREIOT_ENABLE_RUNTIME_API") == "1":
 
 print("Starting Ryu with SecureIoT applications.")
 print("PacketIn collection mirror: enabled.")
-print("Shadow API: live + continuous; enforcement enabled; automatic unblock disabled.")
+print("Continuous AI telemetry: %s." % (
+    "enabled" if runtime_env.get("SECUREIOT_AI_CONTINUOUS") == "1" else "disabled"
+))
+print("Shadow API: live + continuous; enforcement=%s; automatic unblock disabled." %
+      runtime_env.get("SHADOW_ENFORCE", "0"))
 print("Shadow enforcement VLAN allow-list: 10,20,30,40,50.")
 print("Public Web API URL is configured; its ngrok tunnel must already be running separately.")
 print("Sensitive environment values are hidden.")

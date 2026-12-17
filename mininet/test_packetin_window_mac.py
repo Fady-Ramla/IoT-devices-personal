@@ -6,7 +6,9 @@ run without importing/installing the Ryu framework.
 """
 import ast
 import copy
+import contextlib
 import ipaddress
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,13 +17,16 @@ from types import SimpleNamespace
 SOURCE = Path(__file__).resolve().parents[1] / "traffic_monitor_merged.py"
 
 
-def load_harness():
+def load_harness(continuous_enabled=False):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     target_class = next(
         node for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "TrafficMonitorMerged"
     )
-    wanted = {"_update_packet_flow_window", "_write_packet_flow_window"}
+    wanted = {
+        "_update_packet_flow_window", "_write_packet_flow_window",
+        "_flush_expired_packet_flow_windows",
+    }
     methods = [
         copy.deepcopy(node) for node in target_class.body
         if isinstance(node, ast.FunctionDef) and node.name in wanted
@@ -41,6 +46,9 @@ def load_harness():
         "PACKET_FLOW_WINDOW": 10.0,
         "MAX_MAC_OBSERVATIONS_PER_FLOW": 32,
         "MAX_MAC_OBSERVATION_FLOWS": 1024,
+        "AI_CONTINUOUS_ENABLED": continuous_enabled,
+        "AI_CONTINUOUS_MAX_WINDOWS": 4096,
+        "time": time,
     }
     exec(compile(module, str(SOURCE), "exec"), namespace)
     Harness = namespace["Harness"]
@@ -304,6 +312,37 @@ class PacketInWindowMacTest(unittest.TestCase):
         self.add_packet(100.0, "00:00:00:00:00:06", "02:10:00:00:00:01")
         row = self.flush_row_for()
         self.assertEqual(row[-2:], ["00:00:00:00:00:06", "00:00:00:00:00:03"])
+
+    def test_continuous_window_aggregates_and_flushes_without_dataset_run(self):
+        Harness = load_harness(continuous_enabled=True)
+        self.subject = Harness()
+        self.run = {
+            "run_id": "continuous-session", "generation": 0,
+            "state": "active", "continuous_ai_only": True,
+        }
+        self.subject.dataset_run = None
+        self.subject.ai_continuous_run = self.run
+        self.subject.dataset_closed = False
+        self.subject.packet_flow_windows = {}
+        self.subject.packet_flow_mac_observations = {}
+        self.subject.mac_to_ip = {}
+        self.subject._get_topology_monitor = lambda: SimpleNamespace(
+            ip_to_mac={
+                "10.10.10.5": "00:00:00:00:00:06",
+                "10.10.20.2": "00:00:00:00:00:03",
+            },
+            mac_to_ip={}, host_location={}, vlan_port_map={},
+        )
+        self.add_packet(100.0, "00:00:00:00:00:06", "00:00:00:00:00:03")
+        self.add_packet(101.0, "00:00:00:00:00:06", "00:00:00:00:00:03")
+        self.subject.dataset_lock = contextlib.nullcontext()
+        self.subject._flush_expired_packet_flow_windows()
+        row = self.subject.written_row
+        self.assertEqual(self.subject.written_run, self.run)
+        self.assertEqual(row[8], 2)
+        self.assertEqual(row[9], 200)
+        self.assertEqual(row[25], "packetin_window")
+        self.assertEqual(self.subject.packet_flow_windows, {})
 
 
 if __name__ == "__main__":

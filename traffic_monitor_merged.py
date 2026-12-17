@@ -216,6 +216,8 @@ try:
     AI_QUEUE_SIZE = max(1, int(os.environ.get("SECUREIOT_AI_QUEUE_SIZE", "1000")))
 except (TypeError, ValueError):
     AI_QUEUE_SIZE = 1000
+AI_CONTINUOUS_ENABLED = os.environ.get("SECUREIOT_AI_CONTINUOUS", "0").strip() == "1"
+AI_CONTINUOUS_MAX_WINDOWS = 4096
 AI_FEATURE_FIELDS = FLOW_HEADER[6:28]
 AI_CONTEXT_FIELDS = ("run_id", "observation_id", "timestamp", "switch_dpid",
                      "src_ip", "dst_ip", "src_mac", "dst_mac",
@@ -1032,6 +1034,16 @@ class TrafficMonitorMerged(
         self.flow_used_xids = {}
         self.ai_flow_poster = AIFlowPoster(self.logger)
 
+        # Opt-in, process-scoped AI telemetry identity. It never participates
+        # in dataset lifecycle state or writes dataset CSV files.
+        self.ai_continuous_run = ({
+            "run_id": str(uuid.uuid4()),
+            "generation": 0,
+            "state": "active",
+            "flow_observation_sequence": 0,
+            "continuous_ai_only": True,
+        } if AI_CONTINUOUS_ENABLED else None)
+
         # Independent telemetry run; never creates or changes
         # active_run.json and never writes Dataset CSV files.
         self.shadow_live_run = {
@@ -1418,6 +1430,19 @@ class TrafficMonitorMerged(
             run = self.dataset_run
             return run if (run and run["state"] == "active"
                            and not self.dataset_error and not self.dataset_closed) else None
+    def _packet_window_run_context(self, dataset_run=None):
+        if dataset_run is not None:
+            return dataset_run
+        if not AI_CONTINUOUS_ENABLED:
+            return None
+        with self.dataset_lock:
+            run = self.dataset_run
+            if run and run.get("state") in ("active", "draining"):
+                return None
+            if (AI_CONTINUOUS_ENABLED and self.ai_continuous_run is not None
+                    and not self.dataset_closed):
+                return self.ai_continuous_run
+            return None
     def _validate_run_files(self, directory, header):
         run_ids = set()
         for path in sorted(directory.glob("*.csv")):
@@ -1847,11 +1872,42 @@ class TrafficMonitorMerged(
         with self.dataset_lock:
             for key, state in list(self.packet_flow_windows.items()):
                 run = state["run"]
-                if (self.dataset_run is run and run["state"] in ("active", "draining")
+                dataset_window = (self.dataset_run is run
+                                  and run["state"] in ("active", "draining"))
+                continuous_window = (
+                    run.get("continuous_ai_only")
+                    and self.ai_continuous_run is run
+                    and AI_CONTINUOUS_ENABLED
+                    and not (self.dataset_run and self.dataset_run.get("state")
+                             in ("active", "draining"))
+                    and not self.dataset_closed
+                )
+                if ((dataset_window or continuous_window)
                         and now - state["start_time"] >= PACKET_FLOW_WINDOW):
                     self._write_packet_flow_window(key, state, lock_held=True)
                     self.packet_flow_windows.pop(key, None)
     def _write_flow_feature_locked(self, row, run):
+        if run is not None and run.get("continuous_ai_only"):
+            if (not AI_CONTINUOUS_ENABLED or self.ai_continuous_run is not run
+                    or (self.dataset_run and self.dataset_run.get("state")
+                        in ("active", "draining"))
+                    or self.dataset_closed):
+                return False
+            if len(row) != len(FLOW_HEADER) - 2:
+                raise ValueError("Flow row schema mismatch")
+            if row[25] != "packetin_window":
+                return False
+            run["flow_observation_sequence"] += 1
+            observation_id = "%s_flow_%08d" % (
+                run["run_id"], run["flow_observation_sequence"]
+            )
+            record = dict(zip(FLOW_HEADER, [run["run_id"], observation_id] + list(row)))
+            mac_key = (run["run_id"], run["generation"], str(row[2]), str(row[3]),
+                       str(row[6]), str(row[4] or ""), str(row[5] or ""))
+            tracker = self.packet_flow_mac_observations.get(mac_key, {})
+            record["mac_observations"] = list(tracker.get("items", []))
+            record["mac_observations_truncated"] = bool(tracker.get("truncated", False))
+            return self.ai_flow_poster.enqueue(build_ai_flow_payload(record))
         if (run is None or self.dataset_run is not run
                 or run["state"] not in ("active", "draining")
                 or self.dataset_error or self.dataset_closed):
@@ -2531,6 +2587,7 @@ class TrafficMonitorMerged(
 
         # Capture at handler entry; never assign a queued packet to a later run.
         packet_run = self._packet_run_context()
+        packet_window_run = self._packet_window_run_context(packet_run)
         msg = ev.msg
 
         datapath = msg.datapath
@@ -2738,9 +2795,9 @@ class TrafficMonitorMerged(
         # This aggregation complements switch FlowStats. Forwarding is
         # coordinated through TopologyMonitor below; this app never emits an
         # independent PacketOut or installs a competing forwarding flow.
-        if packet_run is not None and ipv4_pkt is not None:
+        if packet_window_run is not None and ipv4_pkt is not None:
             self._update_packet_flow_window(
-                packet_timestamp, packet_run, dpid, src_ip, dst_ip,
+                packet_timestamp, packet_window_run, dpid, src_ip, dst_ip,
                 src_port, dst_port, protocol, packet_length, tcp_flags,
                 src_mac, dst_mac
             )
@@ -2915,6 +2972,9 @@ class TrafficMonitorMerged(
         if state is None or now - state["start_time"] >= PACKET_FLOW_WINDOW:
             if state is not None:
                 self._write_packet_flow_window(key, state)
+            if (state is None and run.get("continuous_ai_only")
+                    and len(self.packet_flow_windows) >= AI_CONTINUOUS_MAX_WINDOWS):
+                return
             state = {"run": run, "start_time": now, "last_time": now,
                      "packet_count": 0, "byte_count": 0, "syn_count": 0,
                      "ack_count": 0, "rst_count": 0, "fin_count": 0,
@@ -2936,7 +2996,13 @@ class TrafficMonitorMerged(
             return False
         _, _, dpid, src_ip, dst_ip, protocol, src_port_key, dst_port_key = key
         run = state["run"]
-        if self.dataset_run is not run or run["state"] not in ("active", "draining"):
+        if run.get("continuous_ai_only"):
+            if (not AI_CONTINUOUS_ENABLED or self.ai_continuous_run is not run
+                    or (self.dataset_run and self.dataset_run.get("state")
+                        in ("active", "draining"))
+                    or self.dataset_closed):
+                return False
+        elif self.dataset_run is not run or run["state"] not in ("active", "draining"):
             return False
         end_time = state["last_time"]
         duration = max(end_time - state["start_time"], 0.001)
