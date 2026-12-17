@@ -95,7 +95,7 @@ class IoTPoller:
                  reader: Callable[[str, float], dict] | None = None) -> None:
         self.store = store or IoTTelemetryStore()
         self.devices = list(devices or default_devices())
-        self.interval = max(1.0, float(interval if interval is not None else os.getenv("IOT_POLL_INTERVAL", "5")))
+        self.interval = max(1.0, float(interval if interval is not None else os.getenv("IOT_POLL_INTERVAL", "30")))
         self.port = int(port if port is not None else os.getenv("IOT_SENSOR_PORT", "8081"))
         self.timeout = max(0.2, float(timeout if timeout is not None else os.getenv("IOT_POLL_TIMEOUT", "2")))
         raw_enabled = os.getenv("IOT_POLLING_ENABLED", "1").strip().lower()

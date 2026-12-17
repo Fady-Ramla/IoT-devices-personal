@@ -304,7 +304,7 @@ def start_live_iot_web_api(net, ingest_token):
     project_dir = os.path.dirname(os.path.abspath(__file__))
     server = os.path.join(project_dir, "servers", "web_api_server.py")
     db_path = os.environ.get("SECUREIOT_IOT_DB", "/var/lib/secureiot/iot-telemetry.sqlite3")
-    poll_interval = os.environ.get("IOT_POLL_INTERVAL", "5")
+    poll_interval = os.environ.get("IOT_POLL_INTERVAL", "30")
     sensor_port = os.environ.get("IOT_SENSOR_PORT", "8081")
     get_url = os.environ.get("IOT_TELEMETRY_GET_URL", "")
     get_token = os.environ.get("IOT_TELEMETRY_GET_TOKEN", "")
@@ -434,13 +434,14 @@ def start_demo_services(net, live_iot_api=False):
         f"SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-http-stats.json "
         f"python3 {load_balancer} --listen-host 10.10.20.100 --listen-port 5000 "
         "--backends 10.10.20.2:5000,10.10.20.8:5000 "
+        "--health-interval 32 "
         "> /tmp/lb-5000.log 2>&1 &"
     )
     lb.cmd(
         f"SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-ssh-stats.json "
         f"python3 {load_balancer} --listen-host 10.10.20.100 --listen-port 2222 "
         "--backends 10.10.20.4:2222,10.10.20.20:2222 "
-        "--strategy primary-backup --idle-timeout 0 "
+        "--strategy primary-backup --idle-timeout 0 --health-interval 32 "
         "> /tmp/lb-2222.log 2>&1 &"
     )
     deadline = time.monotonic() + 10
@@ -635,6 +636,7 @@ def start_project_https(net):
         "SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-https-stats.json "
         "python3 %s --listen-host 10.10.20.100 --listen-port 443 "
         "--backends 10.10.20.3:443,10.10.20.19:443 "
+        "--health-interval 32 "
         "--strategy primary-backup --idle-timeout 0 > /tmp/lb-443.log 2>&1 &"
         % shlex.quote(lb)
     )
@@ -691,7 +693,7 @@ def start_project_dns(net):
     lb_host.cmd(
         "SECUREIOT_LB_STATS_FILE=/tmp/secureiot-lb-dns-stats.json "
         "python3 %s --listen-host 10.10.20.100 --listen-port 53 "
-        "--health-timeout 1.0 --forward-timeout 3.0 "
+        "--health-timeout 1.0 --forward-timeout 3.0 --health-interval 32 "
         "--backends 10.10.30.2:53,10.10.30.17:53 "
         "> /tmp/lb-53.log 2>&1 &"
         % shlex.quote(lb)
