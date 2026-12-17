@@ -1,3 +1,1 @@
-# Attack source: load balancer h38 -> primary server h2:5000
-# Run inside Mininet CLI: source /home/ubuntu/demo_cases/demo_06_attack_from_loadbalancer.mn
-attack h38 syn_flood h2 5000 20 5
+h38 sh -c 'for i in $(seq 1 30); do curl -sS --max-time 3 -o /dev/null -w "POST %{http_code}\n" -X POST -H "Content-Type: application/json" --data "{\"username\":\"admin\",\"password\":\"wrong\"}" http://10.10.20.2:5000/login; sleep 1; done'
