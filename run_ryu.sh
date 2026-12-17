@@ -87,6 +87,15 @@ runtime_env.setdefault(
     "SECUREIOT_AI_API_URL",
     "https://ceramics-hunger-unusable.ngrok-free.dev/predict",
 )
+# Be tolerant of the common .env typo:
+# SECUREIOT_AI_API_URL=SECUREIOT_AI_API_URL=https://...
+ai_url = runtime_env["SECUREIOT_AI_API_URL"].strip()
+ai_prefix = "SECUREIOT_AI_API_URL="
+if ai_url.startswith(ai_prefix):
+    ai_url = ai_url[len(ai_prefix):].strip()
+    runtime_env["SECUREIOT_AI_API_URL"] = ai_url
+if not ai_url.startswith(("https://", "http://127.0.0.1:", "http://localhost:")):
+    sys.exit("ERROR: SECUREIOT_AI_API_URL must use HTTPS or a loopback URL")
 runtime_env["SECUREIOT_PACKETIN_COLLECTION_MIRROR"] = "1"
 
 # Optional AI ngrok tunnel. The token is loaded from .env and is never printed
