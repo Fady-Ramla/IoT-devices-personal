@@ -1,0 +1,1 @@
+h2 sh -c 'hping3 -2 -p 5000 -c 100 -i u200000 10.10.20.8 > /tmp/demo10_udp_100.log 2>&1 & echo $! > /tmp/demo10_udp_100.pid; echo "Started demo 10: 100 UDP packets to h18:5000; PID=$(cat /tmp/demo10_udp_100.pid); log=/tmp/demo10_udp_100.log"'

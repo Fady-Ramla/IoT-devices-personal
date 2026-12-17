@@ -1,1 +1,1 @@
-h3 nmap -Pn -n -sS -T3 --max-retries 1 --host-timeout 60s -p 1-1024 10.10.50.21
+h3 nmap -Pn -n -sS -T3 --max-retries 1 --host-timeout 60s -p 1-1024 10.10.20.19

@@ -1,1 +1,1 @@
-h4 sh -c 'for i in $(seq 1 30); do curl -sS --max-time 3 -o /dev/null -w "POST %{http_code}\n" -X POST -H "Content-Type: application/json" --data "{\"username\":\"admin\",\"password\":\"wrong\"}" http://10.10.20.2:5000/login; sleep 1; done'
+h4 sh -c 'for i in $(seq 1 30); do curl -sS --max-time 3 -o /dev/null -w "POST %{http_code}\n" -X POST -H "Content-Type: application/json" --data "{\"username\":\"admin\",\"password\":\"wrong\"}" http://10.10.20.8:5000/login; sleep 1; done'
