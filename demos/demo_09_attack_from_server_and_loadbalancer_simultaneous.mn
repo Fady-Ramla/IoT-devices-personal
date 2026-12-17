@@ -1,10 +1,2 @@
-# Simultaneous lab traffic demo:
-#   h2  (Web/API server) -> h21:5000
-#   h38 (Load Balancer)  -> h21:5000
-# Both sources start together and run for 20 seconds at 50 SYN packets/sec.
-# Requires hping3 inside the Mininet hosts.
-# Run inside Mininet CLI:
-# source /home/ubuntu/demo_cases/demo_09_attack_from_server_and_loadbalancer_simultaneous.mn
-h2 sh -c 'if ! command -v hping3 >/dev/null 2>&1; then echo "hping3 is required on h2"; else timeout 20s hping3 -S -p 5000 -i u20000 10.10.50.21 >/tmp/demo09_h2_to_h21.log 2>&1 & echo "h2 attack started (PID $!)"; fi'
-h38 sh -c 'if ! command -v hping3 >/dev/null 2>&1; then echo "hping3 is required on h38"; else timeout 20s hping3 -S -p 5000 -i u20000 10.10.50.21 >/tmp/demo09_h38_to_h21.log 2>&1 & echo "h38 attack started (PID $!)"; fi'
-echo "Two attack sources started together: h2 and h38 -> h21:5000; duration=20s, rate=50pps each"
+h2 sh -c 'if ! command -v hping3 >/dev/null 2>&1; then echo "hping3 is required on h2"; else timeout 20s hping3 -S -p 5000 -i u20000 10.10.20.8 >/tmp/demo09_h2_to_h18.log 2>&1 & echo "h2 attack started: h2 -> h18:5000 (PID $!)"; fi'
+h38 sh -c 'if ! command -v curl >/dev/null 2>&1; then echo "curl is required on h38"; else timeout 20s sh -c '\''for i in $(seq 1 20); do curl -sS --max-time 3 -o /dev/null -w "POST %{http_code}\n" -X POST -H "Content-Type: application/json" --data "{\\"test\\":\\"demo_09_load_balancer\\"}" http://10.10.20.2:5000/; sleep 1; done'\'' >/tmp/demo09_h38_to_h2.log 2>&1 & echo "h38 attack started: h38 -> h2:5000 (PID $!)"; fi'
