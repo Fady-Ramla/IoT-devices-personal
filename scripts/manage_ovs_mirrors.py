@@ -96,7 +96,17 @@ def apply_mirrors(*, apply: bool = False, runner: Callable = subprocess.run,
             "select_all=true", "output_port=@p", f"{OWNER_KEY}=true",
             "--", "add", "Bridge", item.bridge, "mirrors", "@m",
         ], runner=runner)
-        output(f"Configured {item.bridge} -> {item.port}")
+        # OVS internal ports are commonly created administratively DOWN.
+        # Bring each capture interface up so the sender can open it immediately.
+        result = runner(
+            ["ip", "link", "set", "dev", item.port, "up"],
+            text=True, capture_output=True, check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(
+                f"ip link set {item.port} up failed: {result.stderr.strip()}"
+            )
+        output(f"Configured {item.bridge} -> {item.port} (UP)")
 
 
 def check_mirrors(*, runner: Callable = subprocess.run,

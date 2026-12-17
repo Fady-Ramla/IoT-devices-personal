@@ -20,7 +20,8 @@ class SecurityPacketSenderTests(unittest.TestCase):
         cfg = sender.load_config(config_path)
         self.assertFalse(cfg["enabled"])
         self.assertEqual(len(cfg["_capture_interfaces"]), 6)
-        self.assertEqual(cfg["transport"], "tcp")
+        self.assertEqual(cfg["transport"], "udp")
+        self.assertTrue(cfg["auto_start_with_mininet"])
         self.assertEqual(cfg["receiver_ip"], "100.104.136.59")
 
     def test_tcp_sends_network_order_length_prefix_then_frame(self):

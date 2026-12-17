@@ -49,6 +49,8 @@ class OvsMirrorManagerTests(unittest.TestCase):
         self.assertEqual(len(lines), 6)
         self.assertTrue(all(line.startswith("Configured ") for line in lines))
         transactions = [command for command in recorded if "create" in command and "Mirror" in command]
+        link_up = [command for command in recorded if command[:3] == ["link", "set", "dev"]]
+        self.assertEqual(len(link_up), 6)
         self.assertEqual(len(transactions), 6)
         self.assertTrue(all("select_all=true" in command for command in transactions))
         self.assertTrue(all(any(name in command for name in manager.SWITCHES) for command in transactions))

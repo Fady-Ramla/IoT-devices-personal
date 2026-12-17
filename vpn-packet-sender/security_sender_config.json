@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "auto_start_with_mininet": true,
+  "capture_interface": "sec-mir-s1-ovs,sec-mir-s2-ovs,sec-mir-s3-ovs,sec-mir-s4-ovs,sec-mir-s5-ovs,sec-mir-s6-ovs",
+  "receiver_ip": "100.104.136.59",
+  "receiver_port": 9000,
+  "transport": "udp",
+  "reconnect_delay_seconds": 5,
+  "connect_timeout_seconds": 10,
+  "send_timeout_seconds": 10,
+  "log_stats_every_seconds": 30
+}
