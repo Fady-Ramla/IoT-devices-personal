@@ -1,1 +1,1 @@
-h2 sh -c 'hping3 -2 -p 5000 -c 5000 -i u200000 10.10.20.8 > /tmp/demo11_udp_5000.log 2>&1 & echo $! > /tmp/demo11_udp_5000.pid; echo "Started demo 11: 5000 UDP packets to h18:5000 at about 5 pps; duration about 16m40s; PID=$(cat /tmp/demo11_udp_5000.pid); log=/tmp/demo11_udp_5000.log"'
+h2 sh -c 'hping3 -S -p 5000 -c 5000 -i u200000 10.10.20.8 > /tmp/demo11_tcp_5000.log 2>&1 & echo $! > /tmp/demo11_tcp_5000.pid; echo "Started demo 11: 5000 TCP SYN packets to h18:5000 at about 5 pps; duration about 16m40s; PID=$(cat /tmp/demo11_tcp_5000.pid); log=/tmp/demo11_tcp_5000.log"'

@@ -21,7 +21,7 @@ source ./demos/<demo-file>.mn
 8. `demo_08_ssh_it_admin.mn` — SSH من `h36` و`h37` إلى VIP `h38:2222`.
 9. `demo_09_attack_from_server_and_loadbalancer_simultaneous.mn` — هجوم متزامن من `h2` و`h38` إلى `h21:5000` لمدة 20 ثانية.
 10. `demo_10_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — 100 TCP SYN packets من Web/API primary `h2` إلى backup `h18:5000`، بفاصل 200ms (حوالي 20 ثانية). يعمل في الخلفية؛ السجل `/tmp/demo10_tcp_100.log` والـPID في `/tmp/demo10_tcp_100.pid`.
-11. `demo_11_long_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — 5000 UDP packets من `h2` إلى `h18:5000`، بمعدل نحو 5 packets/ثانية (حوالي 16 دقيقة و40 ثانية). يعمل في الخلفية؛ السجل `/tmp/demo11_udp_5000.log` والـPID في `/tmp/demo11_udp_5000.pid`.
+11. `demo_11_long_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — 5000 TCP SYN packets من `h2` إلى `h18:5000`، بمعدل نحو 5 packets/ثانية (حوالي 16 دقيقة و40 ثانية). يعمل في الخلفية؛ السجل `/tmp/demo11_tcp_5000.log` والـPID في `/tmp/demo11_tcp_5000.pid`.
 
 تحتاج سيناريوهات `hping3` إلى وجود `hping3` داخل الـhost المُرسل، كما يحتاج سيناريو Nmap إلى وجود `nmap` على `h3`.
 
@@ -37,7 +37,7 @@ h21 pkill -f 'ping -c 1 -W 1 10.10.50.22'
 
 ```text
 h2 sh -c 'kill "$(cat /tmp/demo10_tcp_100.pid)" 2>/dev/null || true'
-h2 sh -c 'kill "$(cat /tmp/demo11_udp_5000.pid)" 2>/dev/null || true'
+h2 sh -c 'kill "$(cat /tmp/demo11_tcp_5000.pid)" 2>/dev/null || true'
 ```
 
 ## متابعة Load Balancer وFlow stats
