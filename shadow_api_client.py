@@ -617,10 +617,6 @@ def _apply_shadow_verdict(request_payload, result, metadata):
     ):
         return {"status": "skipped", "reason": "no_valid_http_200_verdict"}
 
-    token = os.environ.get("SECUREIOT_CONTROL_TOKEN", "").strip()
-    if not token:
-        return {"status": "rejected", "reason": "missing_control_token"}
-
     url = os.environ.get(
         "SHADOW_ENFORCEMENT_URL",
         "http://127.0.0.1:8080/shadow/verdict",
@@ -643,13 +639,14 @@ def _apply_shadow_verdict(request_payload, result, metadata):
         "request_id": metadata.get("observation_id"),
         "observation_id": metadata.get("observation_id"),
     }
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("SECUREIOT_CONTROL_TOKEN", "").strip()
+    if token:
+        headers["X-SecureIoT-Token"] = token
     request = urllib.request.Request(
         url,
         data=json.dumps(body, allow_nan=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "X-SecureIoT-Token": token,
-        },
+        headers=headers,
         method="POST",
     )
     try:

@@ -92,10 +92,13 @@ def main():
     env.update(os.environ)  # explicit command-line environment overrides project defaults
     api_token = os.environ.get("SECUREIOT_API_TOKEN") or token_file.get("SECUREIOT_API_TOKEN") or dotenv.get("SECUREIOT_API_TOKEN", "")
     control_token = os.environ.get("SECUREIOT_CONTROL_TOKEN") or dotenv.get("SECUREIOT_CONTROL_TOKEN", "")
-    if len(api_token) < 32:
-        raise SystemExit("ERROR: SECUREIOT_API_TOKEN missing; configure ~/.secureiot_api_token or .env (never paste it here).")
-    if len(control_token) < 32 or control_token.startswith("CHANGE_ME"):
-        raise SystemExit("ERROR: valid SECUREIOT_CONTROL_TOKEN required in .env (never paste it here).")
+    tokenless = (os.environ.get("SECUREIOT_DISABLE_CONTROL_AUTH", dotenv.get("SECUREIOT_DISABLE_CONTROL_AUTH", "0"))
+                 .strip().lower() in {"1", "true", "yes"})
+    if not tokenless:
+        if len(api_token) < 32:
+            raise SystemExit("ERROR: SECUREIOT_API_TOKEN missing; configure ~/.secureiot_api_token or .env.")
+        if len(control_token) < 32 or control_token.startswith("CHANGE_ME"):
+            raise SystemExit("ERROR: valid SECUREIOT_CONTROL_TOKEN required in .env.")
     for port in (6633, 8080):
         if port_open(port):
             raise SystemExit("ERROR: localhost port %d is already in use. This launcher will not stop or reuse an existing controller." % port)
@@ -106,6 +109,8 @@ def main():
     env.update({"SECUREIOT_API_TOKEN": api_token,
                 "SECUREIOT_CONTROL_TOKEN": control_token,
                 "SECUREIOT_ENABLE_RUNTIME_API": "1",
+                "SECUREIOT_DISABLE_API_AUTH": "1" if tokenless else "0",
+                "SECUREIOT_DISABLE_CONTROL_AUTH": "1" if tokenless else "0",
                 "SECUREIOT_E2E_DEMO": "1",
                 "START_DEMO_SERVICES": "1",
                 "START_IOT_SIMULATORS": "1",

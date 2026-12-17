@@ -59,14 +59,18 @@ def main():
     env = read_env()
     api_token = os.environ.get("SECUREIOT_API_TOKEN", env.get("SECUREIOT_API_TOKEN", "")).strip()
     control_token = os.environ.get("SECUREIOT_CONTROL_TOKEN", env.get("SECUREIOT_CONTROL_TOKEN", "")).strip()
-    if len(api_token) < 32 or api_token.startswith("CHANGE_ME"):
-        print("ERROR: valid SECUREIOT_API_TOKEN is required")
-        return 2
-    if len(control_token) < 32 or control_token.startswith("CHANGE_ME"):
-        print("ERROR: valid SECUREIOT_CONTROL_TOKEN is required")
-        return 2
+    tokenless = (os.environ.get("SECUREIOT_DISABLE_CONTROL_AUTH", env.get("SECUREIOT_DISABLE_CONTROL_AUTH", "0"))
+                 .strip().lower() in {"1", "true", "yes"})
+    if not tokenless:
+        if len(api_token) < 32 or api_token.startswith("CHANGE_ME"):
+            print("ERROR: valid SECUREIOT_API_TOKEN is required")
+            return 2
+        if len(control_token) < 32 or control_token.startswith("CHANGE_ME"):
+            print("ERROR: valid SECUREIOT_CONTROL_TOKEN is required")
+            return 2
 
-    status, inventory = request("/topology/hosts", {"Authorization": f"Bearer {api_token}"})
+    inventory_headers = {} if tokenless else {"Authorization": f"Bearer {api_token}"}
+    status, inventory = request("/topology/hosts", inventory_headers)
     if status != 200:
         print(f"Inventory check failed: HTTP {status}; {json.dumps(inventory)}")
         return 1
@@ -100,7 +104,8 @@ def main():
         "request_id": f"h38-{decision.lower()}-{int(time.time() * 1000)}",
         "reason": "Approved live load-balancer VIP takeover test",
     }
-    status, result = request("/network/action", {"X-SecureIoT-Token": control_token}, "POST", payload)
+    action_headers = {} if tokenless else {"X-SecureIoT-Token": control_token}
+    status, result = request("/network/action", action_headers, "POST", payload)
     print(f"HTTP {status}; host=h38; action={action}; ip={TARGET_IP}; mac={TARGET_MAC}")
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if status == 200 and isinstance(result, dict) and result.get("success") else 1

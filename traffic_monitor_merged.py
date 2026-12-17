@@ -294,6 +294,13 @@ def build_ai_flow_payload(record):
     return {"features": features, "context": context}
 
 
+def _control_auth_disabled():
+    """Return whether local lab control endpoints intentionally skip tokens."""
+    return os.environ.get("SECUREIOT_DISABLE_CONTROL_AUTH", "0").strip().lower() in {
+        "1", "true", "yes"
+    }
+
+
 class AIFlowPoster:
     """Bounded, asynchronous JSON POST client; network failures never block Ryu."""
     def __init__(self, logger, endpoint=AI_API_URL, token=AI_API_TOKEN,
@@ -440,25 +447,26 @@ class NetworkActionController(ControllerBase):
         **kwargs
     ):
 
-        expected_token = self.monitor.control_token
-        supplied_token = req.headers.get("X-SecureIoT-Token", "")
-        if not expected_token:
-            return Response(
-                status=503, content_type="application/json",
-                charset="utf-8",
-                body=json.dumps({
-                    "success": False, "status": "unavailable",
-                    "message": "Zero Trust control token is not configured"
-                }).encode("utf-8"))
-        if not supplied_token or not hmac.compare_digest(
-                supplied_token, expected_token):
-            return Response(
-                status=401, content_type="application/json",
-                charset="utf-8",
-                body=json.dumps({
-                    "success": False, "status": "unauthorized",
-                    "message": "Valid Zero Trust control token required"
-                }).encode("utf-8"))
+        if not _control_auth_disabled():
+                    expected_token = self.monitor.control_token
+                    supplied_token = req.headers.get("X-SecureIoT-Token", "")
+                    if not expected_token:
+                        return Response(
+                            status=503, content_type="application/json",
+                            charset="utf-8",
+                            body=json.dumps({
+                                "success": False, "status": "unavailable",
+                                "message": "Zero Trust control token is not configured"
+                            }).encode("utf-8"))
+                    if not supplied_token or not hmac.compare_digest(
+                            supplied_token, expected_token):
+                        return Response(
+                            status=401, content_type="application/json",
+                            charset="utf-8",
+                            body=json.dumps({
+                                "success": False, "status": "unauthorized",
+                                "message": "Valid Zero Trust control token required"
+                            }).encode("utf-8"))
 
         try:
 
@@ -589,20 +597,21 @@ class NetworkActionController(ControllerBase):
     @route("shadow_verdict", "/shadow/verdict", methods=["POST"])
     def shadow_verdict(self, req, **kwargs):
         """Apply only explicitly enabled, scoped Shadow device verdicts."""
-        expected_token = getattr(self.monitor, "control_token", "")
-        supplied_token = req.headers.get("X-SecureIoT-Token", "")
-        if not expected_token:
-            return Response(status=503, content_type="application/json",
-                            charset="utf-8", body=json.dumps({
-                                "success": False, "status": "unavailable",
-                                "message": "Zero Trust control token is not configured"
-                            }).encode("utf-8"))
-        if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
-            return Response(status=401, content_type="application/json",
-                            charset="utf-8", body=json.dumps({
-                                "success": False, "status": "unauthorized",
-                                "message": "Valid Zero Trust control token required"
-                            }).encode("utf-8"))
+        if not _control_auth_disabled():
+                    expected_token = getattr(self.monitor, "control_token", "")
+                    supplied_token = req.headers.get("X-SecureIoT-Token", "")
+                    if not expected_token:
+                        return Response(status=503, content_type="application/json",
+                                        charset="utf-8", body=json.dumps({
+                                            "success": False, "status": "unavailable",
+                                            "message": "Zero Trust control token is not configured"
+                                        }).encode("utf-8"))
+                    if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+                        return Response(status=401, content_type="application/json",
+                                        charset="utf-8", body=json.dumps({
+                                            "success": False, "status": "unauthorized",
+                                            "message": "Valid Zero Trust control token required"
+                                        }).encode("utf-8"))
         try:
             payload = json.loads(req.body.decode("utf-8"))
         except (TypeError, ValueError, UnicodeDecodeError) as exc:
@@ -637,21 +646,22 @@ class NetworkActionController(ControllerBase):
     )
     def security_decision(self, req, **kwargs):
         """Accept Security telemetry and execute only its BLOCK decision."""
-        expected_token = self.monitor.control_token
-        supplied_token = req.headers.get("X-SecureIoT-Token", "")
-        if not expected_token:
-            return Response(status=503, content_type="application/json",
-                            charset="utf-8", body=json.dumps({
-                                "success": False, "status": "unavailable",
-                                "message": "Zero Trust control token is not configured"
-                            }).encode("utf-8"))
-        if not supplied_token or not hmac.compare_digest(
-                supplied_token, expected_token):
-            return Response(status=401, content_type="application/json",
-                            charset="utf-8", body=json.dumps({
-                                "success": False, "status": "unauthorized",
-                                "message": "Valid Zero Trust control token required"
-                            }).encode("utf-8"))
+        if not _control_auth_disabled():
+                    expected_token = self.monitor.control_token
+                    supplied_token = req.headers.get("X-SecureIoT-Token", "")
+                    if not expected_token:
+                        return Response(status=503, content_type="application/json",
+                                        charset="utf-8", body=json.dumps({
+                                            "success": False, "status": "unavailable",
+                                            "message": "Zero Trust control token is not configured"
+                                        }).encode("utf-8"))
+                    if not supplied_token or not hmac.compare_digest(
+                            supplied_token, expected_token):
+                        return Response(status=401, content_type="application/json",
+                                        charset="utf-8", body=json.dumps({
+                                            "success": False, "status": "unauthorized",
+                                            "message": "Valid Zero Trust control token required"
+                                        }).encode("utf-8"))
         try:
             payload = json.loads(req.body.decode("utf-8"))
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -674,22 +684,23 @@ class NetworkActionController(ControllerBase):
                             }).encode("utf-8"))
 
     def _link_action(self, req, action):
-        expected_token = self.monitor.control_token
-        supplied_token = req.headers.get("X-SecureIoT-Token", "")
-        if not expected_token:
-            return Response(
-                status=503, content_type="application/json", charset="utf-8",
-                body=json.dumps({
-                    "success": False, "status": "unavailable",
-                    "message": "Zero Trust control token is not configured"
-                }).encode("utf-8"))
-        if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
-            return Response(
-                status=401, content_type="application/json", charset="utf-8",
-                body=json.dumps({
-                    "success": False, "status": "unauthorized",
-                    "message": "Valid Zero Trust control token required"
-                }).encode("utf-8"))
+        if not _control_auth_disabled():
+                    expected_token = self.monitor.control_token
+                    supplied_token = req.headers.get("X-SecureIoT-Token", "")
+                    if not expected_token:
+                        return Response(
+                            status=503, content_type="application/json", charset="utf-8",
+                            body=json.dumps({
+                                "success": False, "status": "unavailable",
+                                "message": "Zero Trust control token is not configured"
+                            }).encode("utf-8"))
+                    if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+                        return Response(
+                            status=401, content_type="application/json", charset="utf-8",
+                            body=json.dumps({
+                                "success": False, "status": "unauthorized",
+                                "message": "Valid Zero Trust control token required"
+                            }).encode("utf-8"))
         try:
             data = json.loads(req.body.decode("utf-8"))
             src_dpid = int(data["src_dpid"])
