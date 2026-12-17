@@ -7,6 +7,7 @@ python3 - <<'PY'
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -87,6 +88,57 @@ runtime_env.setdefault(
     "https://ceramics-hunger-unusable.ngrok-free.dev/predict",
 )
 runtime_env["SECUREIOT_PACKETIN_COLLECTION_MIRROR"] = "1"
+
+# Optional AI ngrok tunnel. The token is loaded from .env and is never printed
+# or committed; the tunnel exposes only the local AI receiver on port 5001.
+ngrok_token = runtime_env.get("NGROK_AUTHTOKEN", "").strip()
+ngrok_domain = runtime_env.get(
+    "NGROK_AI_DOMAIN", "ceramics-hunger-unusable.ngrok-free.dev"
+).strip()
+ngrok_target = runtime_env.get("NGROK_AI_TARGET", "127.0.0.1:5001").strip()
+ngrok_enabled = runtime_env.get("NGROK_AI_ENABLED", "1").strip() == "1"
+
+if ngrok_token and ngrok_enabled:
+    ngrok = shutil.which("ngrok")
+    if not ngrok:
+        sys.exit("ERROR: NGROK_AUTHTOKEN is set but ngrok was not found")
+    if not ngrok_domain or not re.fullmatch(
+        r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", ngrok_domain
+    ):
+        sys.exit("ERROR: NGROK_AI_DOMAIN is invalid")
+    if not ngrok_target or any(char in ngrok_target for char in "'\";&|\n"):
+        sys.exit("ERROR: NGROK_AI_TARGET is invalid")
+
+    subprocess.run(
+        [ngrok, "config", "add-authtoken", ngrok_token],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    tunnel_marker = "ngrok http " + ngrok_target
+    tunnel_running = subprocess.run(
+        ["pgrep", "-af", tunnel_marker],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    if not tunnel_running:
+        log_path = Path("/tmp/secureiot-ai-ngrok.log")
+        pid_path = Path("/tmp/secureiot-ai-ngrok.pid")
+        log_handle = log_path.open("ab")
+        process = subprocess.Popen(
+            [ngrok, "http", ngrok_target, "--domain", ngrok_domain],
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        pid_path.write_text(str(process.pid) + "\n", encoding="utf-8")
+        log_handle.close()
+        print("AI ngrok tunnel started: https://%s -> %s" %
+              (ngrok_domain, ngrok_target))
+    else:
+        print("AI ngrok tunnel already running: https://%s -> %s" %
+              (ngrok_domain, ngrok_target))
 
 # The one-command E2E demo must never send telemetry to an external AI URL.
 if runtime_env.get("SECUREIOT_E2E_DEMO") == "1":
