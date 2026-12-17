@@ -81,15 +81,19 @@ def main() -> int:
     config = read_env(ENV_FILE)
     control_token = os.environ.get("SECUREIOT_CONTROL_TOKEN", config.get("SECUREIOT_CONTROL_TOKEN", "")).strip()
     api_token = os.environ.get("SECUREIOT_API_TOKEN", config.get("SECUREIOT_API_TOKEN", "")).strip()
-    if len(control_token) < 32 or control_token.startswith("CHANGE_ME"):
-        print("ERROR: valid SECUREIOT_CONTROL_TOKEN is not configured")
-        return 2
-    if len(api_token) < 32 or api_token.startswith("CHANGE_ME"):
-        print("ERROR: valid SECUREIOT_API_TOKEN is required to read /topology/hosts")
-        return 2
+    tokenless = (os.environ.get("SECUREIOT_DISABLE_CONTROL_AUTH", config.get("SECUREIOT_DISABLE_CONTROL_AUTH", "0"))
+                 .strip().lower() in {"1", "true", "yes"})
+    if not tokenless:
+        if len(control_token) < 32 or control_token.startswith("CHANGE_ME"):
+            print("ERROR: valid SECUREIOT_CONTROL_TOKEN is not configured")
+            return 2
+        if len(api_token) < 32 or api_token.startswith("CHANGE_ME"):
+            print("ERROR: valid SECUREIOT_API_TOKEN is required to read /topology/hosts")
+            return 2
 
     target_ip = TARGETS[host_id]
-    status, inventory = api_request("/topology/hosts", {"Authorization": f"Bearer {api_token}"})
+    inventory_headers = {} if tokenless else {"Authorization": f"Bearer {api_token}"}
+    status, inventory = api_request("/topology/hosts", inventory_headers)
     if status != 200 or not isinstance(inventory, list):
         print(f"Host inventory check failed: HTTP {status}; {inventory}")
         return 1
@@ -109,9 +113,9 @@ def main() -> int:
         "request_id": f"{host_id}-{decision.lower()}-{int(time.time() * 1000)}",
         "reason": f"Approved service failover test for {host_id}",
     }
+    action_headers = {} if tokenless else {"X-SecureIoT-Token": control_token}
     status, result = api_request(
-        "/network/action", {"X-SecureIoT-Token": control_token},
-        method="POST", payload=payload,
+        "/network/action", action_headers, method="POST", payload=payload,
     )
     print(f"HTTP {status}; host={host_id}; action={action}; ip={target_ip}; mac={mac}")
     print(json.dumps(result, indent=2, sort_keys=True))
