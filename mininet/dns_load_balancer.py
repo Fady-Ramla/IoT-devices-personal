@@ -139,6 +139,14 @@ class DnsLoadBalancer:
 
     def choose_backend(self):
         healthy = self.refresh_health_state()
+        failed = [backend for backend in self.backends if backend not in healthy]
+        print(
+            "DNS_REQUEST_HEALTH_CHECK healthy=%s failed=%s" % (
+                ",".join(f"{host}:{port}" for host, port in healthy) or "none",
+                ",".join(f"{host}:{port}" for host, port in failed) or "none",
+            ),
+            flush=True,
+        )
         if not healthy:
             return None, False
         primary = self.backends[0]
@@ -211,7 +219,6 @@ class DnsLoadBalancer:
         )
         server.bind((self.listen_host, self.listen_port))
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
-        threading.Thread(target=self._health_monitor_loop, daemon=True).start()
         print(
             f"DNS_LOAD_BALANCER_READY listen={self.listen_host}:{self.listen_port} "
             f"stats_file={self.stats_file}", flush=True
@@ -243,8 +250,8 @@ def main():
     parser.add_argument("--backends", required=True)
     parser.add_argument("--health-timeout", type=float, default=1.0)
     parser.add_argument("--forward-timeout", type=float, default=3.0)
-    parser.add_argument("--health-interval", type=float, default=2.0,
-                        help="seconds between automatic backend health sweeps")
+    parser.add_argument("--health-interval", type=float, default=32.0,
+                        help="deprecated compatibility option; checks run at startup and per request")
     args = parser.parse_args()
     DnsLoadBalancer(
         args.listen_host,

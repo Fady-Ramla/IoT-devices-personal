@@ -215,6 +215,15 @@ class TcpLoadBalancer:
                 ordered = self.backends[self.next_backend:] + self.backends[:self.next_backend]
                 self.next_backend = (self.next_backend + 1) % len(self.backends)
         healthy_set = set(self.refresh_health_state())
+        failed = [backend for backend in self.backends if backend not in healthy_set]
+        print(
+            "LB_REQUEST_HEALTH_CHECK listen_port=%s healthy=%s failed=%s" % (
+                self.listen_port,
+                ",".join(f"{host}:{port}" for host, port in healthy_set) or "none",
+                ",".join(f"{host}:{port}" for host, port in failed) or "none",
+            ),
+            flush=True,
+        )
         healthy = [backend for backend in ordered if backend in healthy_set]
         for backend in ordered:
             if backend in healthy:
@@ -309,7 +318,6 @@ class TcpLoadBalancer:
         server.bind((self.listen_host, self.listen_port))
         server.listen(128)
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
-        threading.Thread(target=self._health_monitor_loop, daemon=True).start()
         print(f"LOAD_BALANCER_READY listen={self.listen_host}:{self.listen_port} stats_file={self.stats_file}", flush=True)
         try:
             while True:
@@ -339,8 +347,8 @@ def main():
                         default="round-robin")
     parser.add_argument("--idle-timeout", type=float, default=30.0,
                         help="seconds without traffic before closing a relay; 0 disables")
-    parser.add_argument("--health-interval", type=float, default=2.0,
-                        help="seconds between automatic backend health sweeps")
+    parser.add_argument("--health-interval", type=float, default=32.0,
+                        help="deprecated compatibility option; checks run at startup and per request")
     args = parser.parse_args()
     TcpLoadBalancer(
         args.listen_host, args.listen_port, parse_backends(args.backends),
