@@ -147,6 +147,7 @@ from zero_trust.zero_trust_decision import ZeroTrustDecision
 # =============================================================
 
 from topology_monitor import EventRerouteHost, EventPacketInObserved
+from availability_measurement import WholeSystemAvailability
 import uuid
 
 # SHADOW_FLOW_API_INTEGRATION_V1
@@ -998,6 +999,7 @@ class TrafficMonitorMerged(
 
         self.action_history = {}
         self.security_decisions = {}
+        self.availability_measurement = WholeSystemAvailability(self.logger)
 
         # -----------------------------------------------------
         # Legacy CLFF state
@@ -3475,25 +3477,50 @@ class TrafficMonitorMerged(
             classifier = getattr(topology, "classify_security_target", None)
             target = classifier(ip=host_ip, mac=mac) if callable(classifier) else {}
             target_type = target.get("target_type") if isinstance(target, dict) else None
-            if target_type == "load_balancer":
-                method = (topology.block_load_balancer
-                          if action == ACTION_BLOCK_DEVICE
-                          else topology.unblock_load_balancer)
-                if action == ACTION_BLOCK_DEVICE:
-                    result = method(ip=host_ip, mac=mac,
-                                    request_id=request_id, reason=reason)
-                else:
-                    result = method(request_id=request_id, reason=reason)
-                result["target_type"] = "load_balancer"
-            else:
+            block_target = {
+                "request_id": request_id,
+                "action": action,
+                "host_ip": host_ip,
+                "mac": mac,
+                "reason": reason,
+                "target_type": target_type,
+            }
+
+            def enforce():
+                if target_type == "load_balancer":
+                    method = (topology.block_load_balancer
+                              if action == ACTION_BLOCK_DEVICE
+                              else topology.unblock_load_balancer)
+                    if action == ACTION_BLOCK_DEVICE:
+                        result = method(ip=host_ip, mac=mac,
+                                        request_id=request_id, reason=reason)
+                    else:
+                        result = method(request_id=request_id, reason=reason)
+                    result["target_type"] = "load_balancer"
+                    return result
+
                 method = (topology.block_device if action == ACTION_BLOCK_DEVICE
                           else topology.unblock_device)
                 if action == ACTION_BLOCK_DEVICE:
-                    result = method(mac=mac, ip=host_ip, request_id=request_id,
-                                    reason=reason, attack_flow=attack_flow)
-                else:
-                    result = method(mac=mac, ip=host_ip, request_id=request_id,
-                                    reason=reason)
+                    return method(mac=mac, ip=host_ip, request_id=request_id,
+                                  reason=reason, attack_flow=attack_flow)
+                return method(mac=mac, ip=host_ip, request_id=request_id,
+                              reason=reason)
+
+            if action == ACTION_BLOCK_DEVICE:
+                try:
+                    runtime_api = app_manager.lookup_service_brick("RuntimeNetworkApi")
+                    telemetry_store = getattr(runtime_api, "iot_store", None)
+                    result = self.availability_measurement.measure_block_impact(
+                        self, topology, telemetry_store, block_target, enforce,
+                    )
+                except Exception:
+                    self.logger.exception(
+                        "Availability measurement failed; preserving BLOCK_DEVICE enforcement"
+                    )
+                    result = enforce()
+            else:
+                result = enforce()
             self._record_action(
                 request_id=request_id, host_ip=host_ip, mac=mac, action=action,
                 status=result.get("status", "failed"), reason=reason)
