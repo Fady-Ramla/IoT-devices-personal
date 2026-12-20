@@ -2,6 +2,7 @@
 """Mock /network/action test for logging-only BLOCK_DEVICE availability."""
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import sys
@@ -47,6 +48,14 @@ class MockMonitor:
 
     def get_switches(self):
         return list(range(1, 7))
+
+    def _aggregate_load_balancer_stats(self):
+        return {
+            "services": {
+                name: {"status": "running", "active_failures": 0}
+                for name in ("dns", "http_api", "https", "ssh")
+            }
+        }
 
     def _get_topology_monitor(self):
         return self.topology
@@ -148,9 +157,33 @@ def main():
 
         assert result["success"] is True
         assert result["action"] == "BLOCK_DEVICE"
-        assert "WHOLE_SYSTEM_AVAILABILITY" in log_stream.getvalue()
-        assert "phase=before_block" not in log_stream.getvalue()  # phase is JSON
+        assert result["status"] == "executed"
         assert len(topology.blocked_devices) == 1
+
+        log_lines = log_stream.getvalue().splitlines()
+        snapshot_prefix = "WHOLE_SYSTEM_AVAILABILITY "
+        snapshots = [
+            ast.literal_eval(line[len(snapshot_prefix):])
+            for line in log_lines
+            if line.startswith(snapshot_prefix)
+        ]
+        assert [snapshot["phase"] for snapshot in snapshots] == [
+            "before_block", "after_block"
+        ]
+        before, after = snapshots
+        assert before["availability_percent"] == 100.0
+        assert after["availability_percent"] == 99.56
+        assert before["components"]["services"] == 100.0
+        assert after["components"]["services"] == 100.0
+        assert before["counts"]["hosts_active"] == 38
+        assert after["counts"]["hosts_active"] == 37
+        assert before["counts"]["blocked_devices"] == 0
+        assert after["counts"]["blocked_devices"] == 1
+        impact_line = next(
+            line for line in log_lines
+            if line.startswith("WHOLE_SYSTEM_AVAILABILITY_IMPACT ")
+        )
+        assert "before=100.00 after=99.56 delta=-0.44" in impact_line
 
         print("\n--- LOGS ---")
         print(log_stream.getvalue(), end="")
