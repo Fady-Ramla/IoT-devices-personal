@@ -22,6 +22,30 @@ source ./demos/<demo-file>.mn
 9. `demo_09_attack_from_server_and_loadbalancer_simultaneous.mn` — هجوم متزامن من `h2` و`h38` إلى `h21:5000` لمدة 20 ثانية.
 10. `demo_10_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — 100 TCP SYN packets من Web/API primary `h2` إلى backup `h18:5000`، بفاصل 200ms (حوالي 20 ثانية). يعمل في الخلفية؛ السجل `/tmp/demo10_tcp_100.log` والـPID في `/tmp/demo10_tcp_100.pid`.
 11. `demo_11_long_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — 5000 TCP SYN packets من `h2` إلى `h18:5000`، بمعدل نحو 5 packets/ثانية (حوالي 16 دقيقة و40 ثانية). يعمل في الخلفية؛ السجل `/tmp/demo11_tcp_5000.log` والـPID في `/tmp/demo11_tcp_5000.pid`.
+12. `demo_12_block_reroute_normal_http.mn` — يبدأ HTTP طبيعيًا كل ثانيتين من `h19` إلى VIP `10.10.20.100:5000`، وبعدها بأربع ثوانٍ يبدأ هجومًا محدودًا من `h2` إلى `h18:5000` (100 SYN بمدة قصوى 20 ثانية). الـflow الطبيعي `h19 → VIP` لا يستخدم المهاجم أو الخادم المستهدف كطرف، ويمر في المسار المرصود عبر `s5–s1–s2`؛ أما هجوم `h2 → h18` فيستخدم وصلة `s1–s5`. شغّلي BLOCK من Security أثناء الهجوم، باستخدام نفس مسار القرار الذي يعمل عندك. يحفظ الديمو MAC الخاص بـ`h2` في `/tmp/demo12_h2_mac.txt`.
+
+### Demo 12: تنفيذ BLOCK والتحقق من rerouting
+
+من طرفية عادية على جهاز Ryu، بعد بدء الديمو وظهور الهجوم، اقرئي MAC المهاجم الذي حفظه الديمو على الجهاز نفسه:
+
+```bash
+H2_MAC=$(cat /tmp/demo12_h2_mac.txt)
+curl -i -X POST http://127.0.0.1:8080/network/action \
+  -H 'Content-Type: application/json' \
+  -H "X-SecureIoT-Token: $SECUREIOT_CONTROL_TOKEN" \
+  -d "{\"action\":\"BLOCK_DEVICE\",\"mac\":\"$H2_MAC\",\"host_ip\":\"10.10.20.2\",\"request_id\":\"DEMO12-BLOCK-H2-001\",\"reason\":\"controlled demo 12 attack block\"}"
+```
+
+يفرض هذا الطلب الحظر على `h2` صراحةً؛ لا يرسل ملف الديمو قرار BLOCK تلقائيًا. راقبي HTTP الطبيعي وسجلات الأحداث والاستعادة:
+
+```bash
+curl -sS http://127.0.0.1:8080/firewall/events | python3 -m json.tool
+curl -sS http://127.0.0.1:8080/network/events | python3 -m json.tool
+curl -sS http://127.0.0.1:8080/controller/resilience | python3 -m json.tool
+curl -sS 'http://127.0.0.1:8080/topology/paths?source=10.10.20.19&destination=10.10.20.100' | python3 -m json.tool
+```
+
+مع المصادقة المفعّلة، أضيفي `Authorization: Bearer $SECUREIOT_API_TOKEN` لطلبات GET أعلاه. النجاح المتوقع: حدث `BLOCK_DEVICE` للمهاجم، حدث فشل/عزل للرابط، وظهور مسار بديل للـHTTP الطبيعي أو `last_recovery.rerouted > 0` في Resilience. إذا كان للرابط أو المضيف حظر/عزل قديم، ابدئي تشغيلًا نظيفًا قبل الاختبار؛ وإلا قد لا يكون هناك مسار بديل متاح.
 
 تحتاج سيناريوهات `hping3` إلى وجود `hping3` داخل الـhost المُرسل، كما يحتاج سيناريو Nmap إلى وجود `nmap` على `h3`.
 
@@ -38,6 +62,8 @@ h21 pkill -f 'ping -c 1 -W 1 10.10.50.22'
 ```text
 h2 sh -c 'kill "$(cat /tmp/demo10_tcp_100.pid)" 2>/dev/null || true'
 h2 sh -c 'kill "$(cat /tmp/demo11_tcp_5000.pid)" 2>/dev/null || true'
+h19 sh -c 'kill "$(cat /tmp/demo12_normal_h19_vip.pid)" 2>/dev/null || true'
+h2 sh -c 'kill "$(cat /tmp/demo12_attack_h2_h18.pid)" 2>/dev/null || true'
 ```
 
 ## متابعة Load Balancer وFlow stats

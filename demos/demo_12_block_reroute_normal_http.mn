@@ -1,0 +1,9 @@
+# Demo 12: innocent periodic HTTP flow + bounded h2 -> h18 SYN attack.
+# Run with: source ./demos/demo_12_block_reroute_normal_http.mn
+# The normal flow starts first and uses h19 -> VIP h38; the attack uses h2 -> h18.
+# They share the s1-s5 inter-switch edge in the configured route. Trigger BLOCK_DEVICE
+# from the Security/control terminal while the attack is active; do not block h19.
+
+h19 sh -c 'if ! command -v curl >/dev/null 2>&1; then echo "curl is required on h19"; else while true; do date +%T; curl -4 -sS --connect-timeout 2 --max-time 4 -o /dev/null -w "HTTP %{http_code} time=%{time_total}s\n" http://10.10.20.100:5000/health; sleep 2; done > /tmp/demo12_normal_h19_vip.log 2>&1 & echo $! > /tmp/demo12_normal_h19_vip.pid; echo "Started normal HTTP flow: h19 -> VIP 10.10.20.100:5000 every 2s; PID=$(cat /tmp/demo12_normal_h19_vip.pid); log=/tmp/demo12_normal_h19_vip.log"; fi'
+
+h2 sh -c 'cat /sys/class/net/h2-eth0/address > /tmp/demo12_h2_mac.txt; echo "Attacker h2 MAC saved to /tmp/demo12_h2_mac.txt: $(cat /tmp/demo12_h2_mac.txt)"; if ! command -v hping3 >/dev/null 2>&1; then echo "hping3 is required on h2; normal flow remains running"; else (sleep 4; timeout --signal=TERM --kill-after=1s 20s hping3 -S -p 5000 -c 100 -i u200000 10.10.20.8) > /tmp/demo12_attack_h2_h18.log 2>&1 & echo $! > /tmp/demo12_attack_h2_h18.pid; echo "Started bounded attack flow after 4s: h2 -> h18:5000, 100 SYNs; PID=$(cat /tmp/demo12_attack_h2_h18.pid); log=/tmp/demo12_attack_h2_h18.log"; fi'
