@@ -51,6 +51,11 @@ class WholeSystemAvailability:
         status = self._call(topology, ["get_topology_status"], {}) or {}
         switches = self._call(monitor, ["get_switches"], []) or []
         links = self._call(topology, ["get_links"], []) or []
+        # Some runtime adapters expose counts through topology status while
+        # their list endpoints are not ready yet.  Do not report a false 0%
+        # component during that short Ryu startup window.
+        switch_count = len(switches) or int(status.get("switch_count", 0) or 0)
+        link_count = len(links) or int(status.get("link_count", 0) or 0)
         hosts = self._call(topology, ["get_host_status", "get_hosts"], {}) or {}
 
         if isinstance(hosts, dict):
@@ -95,12 +100,18 @@ class WholeSystemAvailability:
 
         components = {
             "control_plane": 1.0 if status.get("topology_ready", True) else 0.0,
-            "switches": min(len(switches), self.expected_switches) / self.expected_switches,
-            "links": min(len(links), self.expected_links) / self.expected_links,
+            "switches": min(switch_count, self.expected_switches) / self.expected_switches,
+            "links": min(link_count, self.expected_links) / self.expected_links,
             "hosts": discovered_hosts / self.expected_hosts,
             "services": sum(service_values) / len(service_values),
-            "iot_telemetry": (iot_online / iot_total) if iot_total else 0.0,
         }
+        # Telemetry is an optional observability provider, not a data-plane
+        # dependency.  Excluding it when the provider has no devices prevents
+        # an unavailable collector from making a healthy network look like
+        # 75% available.  Once devices are registered, their freshness still
+        # contributes to the score normally.
+        if iot_total:
+            components["iot_telemetry"] = iot_online / iot_total
         score = round(100.0 * sum(components.values()) / len(components), 2)
         snapshot = {
             "phase": phase,
@@ -110,8 +121,8 @@ class WholeSystemAvailability:
             "components": {name: round(value * 100.0, 2)
                            for name, value in components.items()},
             "counts": {
-                "switches": len(switches),
-                "links": len(links),
+                "switches": switch_count,
+                "links": link_count,
                 "hosts_active": active_hosts,
                 "hosts_seen": host_count,
                 "iot_online": iot_online,

@@ -2052,9 +2052,13 @@ class TopologyMonitor(app_manager.RyuApp):
     def _device_active_flow_links(self, mac, ip=None, attack_flow=None):
         """Return inter-switch edges for the exact recent attack flow only."""
         if not isinstance(attack_flow, dict):
-            # Preserve legacy broad lookup for logical-quarantine callers;
-            # physical BLOCK below rejects missing context instead of guessing.
-            links = set()
+            # A device-level decision is not enough to identify a physical
+            # link: the endpoint may have several simultaneous flows.  Only
+            # accept the compatibility case where exactly one active flow can
+            # be associated with the device.  Otherwise the caller must send
+            # an explicit attack_flow 5-tuple; guessing here used to isolate
+            # every matching path and caused collateral link failures.
+            candidates = []
             ip_value = str(ip).strip() if ip is not None else ""
             for flow in self.active_flows.values():
                 if not isinstance(flow, dict):
@@ -2063,6 +2067,7 @@ class TopologyMonitor(app_manager.RyuApp):
                         and ip_value not in (flow.get("src_ip"), flow.get("dst_ip"))):
                     continue
                 path = flow.get("path") or []
+                links = set()
                 for index in range(len(path) - 1):
                     try:
                         edge = tuple(sorted((int(path[index]), int(path[index + 1]))))
@@ -2070,7 +2075,11 @@ class TopologyMonitor(app_manager.RyuApp):
                         continue
                     if edge[0] != edge[1]:
                         links.add(edge)
-            return links
+                if links:
+                    candidates.append(links)
+            if len(candidates) != 1:
+                return set()
+            return candidates[0]
         src_ip = str(attack_flow.get("src_ip") or ip or "").strip()
         dst_ip = str(attack_flow.get("dst_ip") or "").strip()
         try:
@@ -2133,11 +2142,12 @@ class TopologyMonitor(app_manager.RyuApp):
         return candidates[0][1]
 
     def _fail_device_flow_links(self, mac, record, recovery_after=None):
-        """Isolate links for controller-tracked flows until manual restore.
+        """Isolate only the link(s) carrying the identified attack flow.
 
-        Security decisions identify the endpoint, not an individual flow. When
-        no flow context is supplied, infer affected paths from the controller's
-        current active-flow registry using the endpoint MAC/IP.
+        Security decisions identify an endpoint, but a physical link failure
+        must identify one flow as well.  Explicit ``attack_flow`` is preferred;
+        a single unambiguous active flow is retained only for compatibility.
+        Ambiguous requests fail closed without touching any link.
         """
         attack_flow = record.get("attack_flow")
         links = self._device_active_flow_links(
@@ -2145,8 +2155,8 @@ class TopologyMonitor(app_manager.RyuApp):
         flow_source = ("security_attack_flow" if isinstance(attack_flow, dict)
                        else "controller_active_flows")
         if not links:
-            # The MAC drop rule is still an effective block. A missing active
-            # path means there is nothing to physically isolate or reroute.
+            # The MAC drop rule is still an effective block.  Do not invent a
+            # link failure when the attack flow is missing or ambiguous.
             result = {
                 "success": True,
                 "status": "no_active_path",
@@ -2156,6 +2166,7 @@ class TopologyMonitor(app_manager.RyuApp):
                 "recovery_after": None,
                 "restore_policy": "manual_only",
                 "flow_source": flow_source,
+                "strict_scope": "attack_flow_only",
             }
             record["security_link_failure"] = result
             return result
@@ -2182,6 +2193,7 @@ class TopologyMonitor(app_manager.RyuApp):
             "recovery_after": None,
             "restore_policy": "manual_only",
             "flow_source": flow_source,
+            "strict_scope": "attack_flow_only",
         }
         record["security_link_failure"] = result
         # Do not schedule _auto_restore_security_flow_links.

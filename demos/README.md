@@ -33,7 +33,7 @@ H2_MAC=$(cat /tmp/demo12_h2_mac.txt)
 curl -i -X POST http://127.0.0.1:8080/network/action \
   -H 'Content-Type: application/json' \
   -H "X-SecureIoT-Token: $SECUREIOT_CONTROL_TOKEN" \
-  -d "{\"action\":\"BLOCK_DEVICE\",\"mac\":\"$H2_MAC\",\"host_ip\":\"10.10.20.2\",\"request_id\":\"DEMO12-BLOCK-H2-001\",\"reason\":\"controlled demo 12 attack block\"}"
+  -d "{\"action\":\"BLOCK_DEVICE\",\"mac\":\"$H2_MAC\",\"host_ip\":\"10.10.20.2\",\"request_id\":\"DEMO12-BLOCK-H2-001\",\"reason\":\"controlled demo 12 attack block\",\"attack_flow\":{\"src_ip\":\"10.10.20.2\",\"dst_ip\":\"10.10.20.8\",\"ip_proto\":6,\"dst_port\":5000}}"
 ```
 
 يفرض هذا الطلب الحظر على `h2` صراحةً؛ لا يرسل ملف الديمو قرار BLOCK تلقائيًا. راقبي HTTP الطبيعي وسجلات الأحداث والاستعادة:
