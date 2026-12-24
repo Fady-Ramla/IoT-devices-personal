@@ -3435,7 +3435,14 @@ class TrafficMonitorMerged(
             if observed_mac_vlan != vlan_id or observed_port_vlan != vlan_id:
                 return {"success": False, "status": "rejected", "message": "source MAC/VLAN identity mismatch"}
         request_id = payload.get("request_id") or payload.get("observation_id")
+        # Shadow producers historically sent the flow either as a nested
+        # attack_flow object or as top-level src/dst fields.  Normalize both
+        # forms so strict link scoping is not silently lost at the API edge.
         raw_flow = payload.get("attack_flow")
+        if not isinstance(raw_flow, dict) and any(
+                payload.get(field) is not None
+                for field in ("src_ip", "dst_ip", "ip_proto", "dst_port")):
+            raw_flow = payload
         attack_flow = None
         if isinstance(raw_flow, dict):
             attack_flow = {

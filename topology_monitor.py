@@ -5992,6 +5992,26 @@ class TopologyMonitor(app_manager.RyuApp):
         block_macs = [mac]
         target_ip = str(ip).strip() if ip is not None else ""
 
+        # Shadow verdicts may be retried while the model is still polling.
+        # Reinstalling the same MAC drop and isolating the same path on every
+        # retry creates duplicate topology events and Ryu churn.  A device
+        # that is already enforced is therefore idempotent until UNBLOCK.
+        existing = self.blocked_devices.get(mac)
+        if (isinstance(existing, dict)
+                and existing.get("enforcement_status") == "executed"):
+            return {
+                "success": True,
+                "status": "already_blocked",
+                "action": "BLOCK_DEVICE",
+                "mac": mac,
+                "ip": ip,
+                "switches": list(existing.get("confirmed_switches", [])),
+                "security_link_failure": existing.get(
+                    "security_link_failure"),
+                "request_id": request_id,
+                "idempotent": True,
+            }
+
         record = {
             "mac": mac,
             "macs": list(block_macs),
