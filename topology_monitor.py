@@ -2085,13 +2085,17 @@ class TopologyMonitor(app_manager.RyuApp):
         try:
             protocol = int(attack_flow.get("ip_proto"))
         except (TypeError, ValueError):
+            # The live Shadow response may contain only src_ip/dst_ip.  In
+            # that case infer protocol and port from the exact active flow
+            # with this endpoint pair below; never broaden the match to all
+            # flows belonging to the device.
             protocol = None
         try:
             dst_port = (None if attack_flow.get("dst_port") in (None, "")
                         else int(attack_flow.get("dst_port")))
         except (TypeError, ValueError):
             dst_port = None
-        if not src_ip or not dst_ip or protocol not in (1, 6, 17):
+        if not src_ip or not dst_ip:
             return set()
 
         candidates = []
@@ -2102,11 +2106,12 @@ class TopologyMonitor(app_manager.RyuApp):
             if (str(flow.get("src_ip") or "") != src_ip
                     or str(flow.get("dst_ip") or "") != dst_ip):
                 continue
-            try:
-                if int(flow.get("ip_proto", -1)) != protocol:
+            if protocol is not None:
+                try:
+                    if int(flow.get("ip_proto", -1)) != protocol:
+                        continue
+                except (TypeError, ValueError):
                     continue
-            except (TypeError, ValueError):
-                continue
             if dst_port is not None:
                 recorded_ports = (flow.get("tcp_dst_port") if protocol == 6
                                   else flow.get("udp_dst_port") if protocol == 17

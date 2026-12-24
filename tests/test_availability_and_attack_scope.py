@@ -56,6 +56,13 @@ class StrictScopeHarness(unittest.TestCase):
         )
         self.assertEqual(links, {(1, 2), (2, 3)})
 
+    def test_shadow_pair_without_protocol_uses_exact_active_pair(self):
+        links = self.device_active_flow_links(
+            "attacker", "10.0.0.2",
+            {"src_ip": "10.0.0.2", "dst_ip": "10.0.0.8"},
+        )
+        self.assertEqual(links, {(1, 2), (2, 3)})
+
 
 class AvailabilityTests(unittest.TestCase):
     def test_missing_telemetry_is_not_counted_as_data_plane_failure(self):
