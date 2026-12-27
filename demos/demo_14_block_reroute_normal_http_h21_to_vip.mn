@@ -1,9 +1,11 @@
 # Demo 14: normal employee HTTP flow rerouted after blocking a different attacker.
 # Run inside Mininet CLI: source ./demos/demo_14_block_reroute_normal_http_h21_to_vip.mn
+# Before starting Ryu, protect the normal-flow host from Shadow auto-enforcement:
+# set SECUREIOT_PROTECTED_IPS=10.10.50.21 in Ryu's environment and restart Ryu.
 # Normal flow: h21 -> Web/API VIP 10.10.20.100:5000, one request every 2s.
 # Attack flow: h2 -> backup Web/API server h18:5000, 10 SYN/s for at most 20s.
-# Both paths use s1-s5. While the attack is active, BLOCK h2 from Security/control.
-# The h2 attack is dropped; the unblocked h21 flow should reroute via s5-s3-s1-s2.
+# During this demo, do not let Shadow auto-block h21; manually BLOCK h2 only.
+# Expected failed shared link: s1-s5; verify rerouting in the resilience endpoint.
 
 h21 sh -c 'if ! command -v curl >/dev/null 2>&1; then echo "curl is required on h21"; else (for i in $(seq 1 30); do date +%T; curl -4 -sS --connect-timeout 2 --max-time 4 -o /dev/null -w "Normal h21->VIP HTTP %{http_code} time=%{time_total}s\\n" http://10.10.20.100:5000/health; sleep 2; done) > /tmp/demo14_normal_h21_vip.log 2>&1 & echo $! > /tmp/demo14_normal_h21_vip.pid; echo "Started normal HTTP flow: h21 -> VIP every 2s for up to 30 requests; PID=$(cat /tmp/demo14_normal_h21_vip.pid); log=/tmp/demo14_normal_h21_vip.log"; fi'
 

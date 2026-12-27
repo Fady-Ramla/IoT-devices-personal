@@ -26,7 +26,7 @@ source ./demos/<demo-file>.mn
 
 13. `demo_13_ping_h20_to_h10_attack_h21_to_h7.mn` — حركة عادية خفيفة من `h20` إلى `h10`: خمس رسائل ping مفردة، واحدة كل 30 ثانية، ثم اختبار SYN محدود من `h21` إلى `h7:80` بمعدل 10 حزم/ثانية لمدة 5 ثوانٍ. سجل ping في `/tmp/demo13_h20_to_h10.log` وPID في `/tmp/demo13_h20_to_h10.pid`؛ MAC الخاص بـ`h21` في `/tmp/demo13_h21_mac.txt`. لإيقاف ping قبل اكتمال الرسائل الخمس: `h20 sh -c 'kill "$(cat /tmp/demo13_h20_to_h10.pid)" 2>/dev/null || true'`.
 
-14. `demo_14_block_reroute_normal_http_h21_to_vip.mn` — starts normal HTTP from `h21` to Web/API VIP `10.10.20.100:5000` every 2 seconds (30 requests max), plus a bounded SYN test from `h2` to backup `h18:5000` (10 SYN/s, max 20s). Both paths use `s1–s5`. While the attack is active, BLOCK `h2` from Security/control; the unblocked `h21` HTTP flow should reroute via `s5–s3–s1–s2`. MAC file: `/tmp/demo14_h2_mac.txt`; HTTP log/PID: `/tmp/demo14_normal_h21_vip.log` and `/tmp/demo14_normal_h21_vip.pid`.
+14. `demo_14_block_reroute_normal_http_h21_to_vip.mn` — HTTP طبيعي من `h21` إلى VIP `10.10.20.100:5000` كل ثانيتين (حد أقصى 30 طلبًا)، مع SYN test محدود من `h2` إلى `h18:5000` (10 SYN/s، بحد أقصى 20 ثانية). احمي `h21` من Shadow auto-enforcement قبل تشغيل Ryu، ثم اعملي BLOCK يدويًا لـ`h2` فقط. المتوقع عزل الوصلة المشتركة `s1–s5` وفحص rerouting للـflow الطبيعي `h21 → VIP`. MAC file: `/tmp/demo14_h2_mac.txt`; HTTP log/PID: `/tmp/demo14_normal_h21_vip.log` و`/tmp/demo14_normal_h21_vip.pid`.
 
 ### Demo 12: تنفيذ BLOCK والتحقق من rerouting
 
@@ -55,7 +55,13 @@ curl -sS 'http://127.0.0.1:8080/topology/paths?source=10.10.20.19&destination=10
 
 ### Demo 14: BLOCK الهجوم وإعادة توجيه HTTP الطبيعي
 
-شغّلي الديمو من `mininet>`، ثم من Terminal منفصل على جهاز Ryu أثناء نافذة SYN التي تدوم حتى 20 ثانية نفّذي BLOCK لـ`h2` (وليس `h21`):
+الناتج السابق أظهر أن Shadow حظر `h21` الطبيعي تلقائيًا (`10.10.50.21`) قبل اختبار rerouting. لمنع تكرار ذلك، أوقفي Ryu ثم أعيدي تشغيله مع حماية `h21` من Shadow enforcement. في أمر التشغيل المعتاد الذي يستخدم `sudo env`، أضيفي السطر التالي ضمن متغيرات البيئة قبل `ryu-manager`، مع الاحتفاظ بأي IPs محمية عندك وإضافتها مفصولة بفواصل:
+
+```bash
+SECUREIOT_PROTECTED_IPS=10.10.50.21 \
+```
+
+هذا الإعداد يمنع **Shadow verdict فقط** من حظر `h21`؛ لا يمنع أمر BLOCK اليدوي الموثق أدناه. بعد تشغيل Ryu والتأكد من خلو الحالة السابقة، شغّلي الديمو من `mininet>`، ثم من Terminal منفصل على جهاز Ryu أثناء نافذة SYN التي تدوم حتى 20 ثانية نفّذي BLOCK يدويًا لـ`h2` (وليس `h21`):
 
 ```shell
 H2_MAC=$(cat /tmp/demo14_h2_mac.txt)
@@ -65,7 +71,7 @@ curl -i -X POST http://127.0.0.1:8080/network/action \
   -d "{\"action\":\"BLOCK_DEVICE\",\"mac\":\"$H2_MAC\",\"host_ip\":\"10.10.20.2\",\"request_id\":\"DEMO14-BLOCK-H2-$(date +%s)\",\"reason\":\"controlled demo 14 normal-flow reroute\",\"attack_flow\":{\"src_ip\":\"10.10.20.2\",\"dst_ip\":\"10.10.20.8\",\"ip_proto\":6,\"dst_port\":5000}}"
 ```
 
-راقبي `/tmp/demo14_normal_h21_vip.log` من Mininet وافحصي `GET /controller/resilience`. المطلوب ظهور flow غير محظور من `10.10.50.21` إلى `10.10.20.100` مع `rerouted > 0` ومسار بديل لا يمر عبر `(1,5)`. بعد الاختبار، أعيدي وصلة `s1–s5` إلى وضعها الطبيعي من Mininet بـ`link s1 s5 up` ثم اعملي UNBLOCK لـ`h2`.
+راقبي `/tmp/demo14_normal_h21_vip.log` من Mininet وافحصي `GET /controller/resilience`. تأكدي أن الحدث اليدوي يستهدف `10.10.20.2` وأن link failure هو `(1,5)`؛ النجاح المطلوب هو flow غير محظور من `10.10.50.21` إلى `10.10.20.100` مع `rerouted > 0` ومسار بديل لا يمر عبر `(1,5)`. لو ظهر BLOCK لـ`10.10.50.21`، أوقفي التجربة؛ حماية Shadow لم تصل إلى عملية Ryu. بعد الاختبار، أعيدي وصلة `s1–s5` إلى وضعها الطبيعي من Mininet بـ`link s1 s5 up` ثم اعملي UNBLOCK لـ`h2`.
 
 ## إيقاف الحركة الطويلة
 
