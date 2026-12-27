@@ -1,0 +1,14 @@
+# Demo 14: BLOCK the attacker and reroute a separate normal HTTP flow.
+# Run inside Mininet CLI: source ./demos/demo_14_block_reroute_normal_http_h22_to_h7.mn
+# Normal flow: h22 -> h7:80, one request per second, bounded to 40 requests.
+# Attack flow: h21 -> h7:80, 10 SYN/s for at most 20 seconds.
+# Both paths cross s5-s3. In a separate Ryu terminal, BLOCK h21 while the
+# attack is active. The blocked h21 flow is skipped; the unblocked h22 flow
+# should be installed on the alternate s5-s1-s3 path.
+
+h7 sh -c 'if ! command -v python3 >/dev/null 2>&1; then echo "python3 is required on h7"; else if ss -ltn 2>/dev/null | grep -q ":80 "; then echo "A listener is already using h7:80; check /tmp/demo14_h7_http.log"; else python3 -m http.server 80 --bind 0.0.0.0 > /tmp/demo14_h7_http.log 2>&1 & echo $! > /tmp/demo14_h7_http.pid; echo "Started normal-flow HTTP server on h7:80; PID=$(cat /tmp/demo14_h7_http.pid)"; fi; fi'
+
+h22 sh -c 'if ! command -v curl >/dev/null 2>&1; then echo "curl is required on h22"; else (for i in $(seq 1 40); do date +%T; curl -4 -sS --connect-timeout 2 --max-time 3 -o /dev/null -w "Normal h22->h7 HTTP %{http_code} time=%{time_total}s\\n" http://10.10.10.7/; sleep 1; done) > /tmp/demo14_normal_h22_h7.log 2>&1 & echo $! > /tmp/demo14_normal_h22_h7.pid; echo "Started bounded normal flow: h22 -> h7:80, up to 40 requests at 1/s; PID=$(cat /tmp/demo14_normal_h22_h7.pid); log=/tmp/demo14_normal_h22_h7.log"; fi'
+
+h21 sh -c 'cat /sys/class/net/h21-eth0/address > /tmp/demo14_h21_mac.txt; echo "Attacker h21 MAC saved to /tmp/demo14_h21_mac.txt: $(cat /tmp/demo14_h21_mac.txt)"'
+attack h21 syn_flood h7 80 10 20

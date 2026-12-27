@@ -26,6 +26,8 @@ source ./demos/<demo-file>.mn
 
 13. `demo_13_ping_h20_to_h10_attack_h21_to_h7.mn` — حركة عادية خفيفة من `h20` إلى `h10`: خمس رسائل ping مفردة، واحدة كل 30 ثانية، ثم اختبار SYN محدود من `h21` إلى `h7:80` بمعدل 10 حزم/ثانية لمدة 5 ثوانٍ. سجل ping في `/tmp/demo13_h20_to_h10.log` وPID في `/tmp/demo13_h20_to_h10.pid`؛ MAC الخاص بـ`h21` في `/tmp/demo13_h21_mac.txt`. لإيقاف ping قبل اكتمال الرسائل الخمس: `h20 sh -c 'kill "$(cat /tmp/demo13_h20_to_h10.pid)" 2>/dev/null || true'`.
 
+14. `demo_14_block_reroute_normal_http_h22_to_h7.mn` — starts a separate normal HTTP flow `h22 → h7:80` (up to 40 requests, 1/s) and a bounded SYN test `h21 → h7:80` (10 SYN/s, max 20s). Both paths use `s5–s3`. While the attack is active, send `BLOCK_DEVICE` for `h21` from Security/control; the attack flow is blocked and the unblocked `h22` flow should reroute via `s5–s1–s3`. MAC file: `/tmp/demo14_h21_mac.txt`; normal HTTP log/PID: `/tmp/demo14_normal_h22_h7.log` and `/tmp/demo14_normal_h22_h7.pid`; server log/PID: `/tmp/demo14_h7_http.log` and `/tmp/demo14_h7_http.pid`. Restore the isolated link after the test with `link s3 s5 up`, then UNBLOCK `h21`.
+
 ### Demo 12: تنفيذ BLOCK والتحقق من rerouting
 
 من طرفية عادية على جهاز Ryu، بعد بدء الديمو وظهور الهجوم، اقرئي MAC المهاجم الذي حفظه الديمو على الجهاز نفسه:
@@ -50,6 +52,20 @@ curl -sS 'http://127.0.0.1:8080/topology/paths?source=10.10.20.19&destination=10
 مع المصادقة المفعّلة، أضيفي `Authorization: Bearer $SECUREIOT_API_TOKEN` لطلبات GET أعلاه. النجاح المتوقع: حدث `BLOCK_DEVICE` للمهاجم، حدث فشل/عزل للرابط، وظهور مسار بديل للـHTTP الطبيعي أو `last_recovery.rerouted > 0` في Resilience. إذا كان للرابط أو المضيف حظر/عزل قديم، ابدئي تشغيلًا نظيفًا قبل الاختبار؛ وإلا قد لا يكون هناك مسار بديل متاح.
 
 تحتاج سيناريوهات `hping3` إلى وجود `hping3` داخل الـhost المُرسل، كما يحتاج سيناريو Nmap إلى وجود `nmap` على `h3`.
+
+### Demo 14: BLOCK الهجوم وإعادة توجيه HTTP الطبيعي
+
+شغّلي Demo 14 من `mininet>`، ثم من Terminal منفصل على جهاز Ryu أثناء نافذة SYN التي تدوم حتى 20 ثانية نفّذي:
+
+```shell
+H21_MAC=$(cat /tmp/demo14_h21_mac.txt)
+curl -i -X POST http://127.0.0.1:8080/network/action \
+  -H 'Content-Type: application/json' \
+  -H "X-SecureIoT-Token: $SECUREIOT_CONTROL_TOKEN" \
+  -d "{\\\"action\\\":\\\"BLOCK_DEVICE\\\",\\\"mac\\\":\\\"$H21_MAC\\\",\\\"host_ip\\\":\\\"10.10.50.21\\\",\\\"request_id\\\":\\\"DEMO14-BLOCK-H21-$(date +%s)\\\",\\\"reason\\\":\\\"controlled demo 14 link-failure reroute\\\",\\\"attack_flow\\\":{\\\"src_ip\\\":\\\"10.10.50.21\\\",\\\"dst_ip\\\":\\\"10.10.10.7\\\",\\\"ip_proto\\\":6,\\\"dst_port\\\":80}}"
+```
+
+راقبي `/tmp/demo14_normal_h22_h7.log` في Mininet وسجّلي `GET /controller/resilience`. النتيجة المطلوبة هي flow طبيعي غير محظور `10.10.50.22 → 10.10.10.7` مع `rerouted > 0` ومسار بديل لا يحتوي `(3,5)`. بعد الاختبار أعيدي اللينك يدويًا؛ UNBLOCK وحده لا يعيد link المعزول تلقائيًا.
 
 ## إيقاف الحركة الطويلة
 
