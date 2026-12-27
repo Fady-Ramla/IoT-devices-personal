@@ -26,7 +26,7 @@ source ./demos/<demo-file>.mn
 
 13. `demo_13_ping_h20_to_h10_attack_h21_to_h7.mn` — حركة عادية خفيفة من `h20` إلى `h10`: خمس رسائل ping مفردة، واحدة كل 30 ثانية، ثم اختبار SYN محدود من `h21` إلى `h7:80` بمعدل 10 حزم/ثانية لمدة 5 ثوانٍ. سجل ping في `/tmp/demo13_h20_to_h10.log` وPID في `/tmp/demo13_h20_to_h10.pid`؛ MAC الخاص بـ`h21` في `/tmp/demo13_h21_mac.txt`. لإيقاف ping قبل اكتمال الرسائل الخمس: `h20 sh -c 'kill "$(cat /tmp/demo13_h20_to_h10.pid)" 2>/dev/null || true'`.
 
-14. `demo_14_block_reroute_normal_http_h22_to_h7.mn` — starts a separate normal HTTP flow `h22 → h7:80` (up to 40 requests, 1/s) and a bounded SYN test `h21 → h7:80` (10 SYN/s, max 20s). Both paths use `s5–s3`. While the attack is active, send `BLOCK_DEVICE` for `h21` from Security/control; the attack flow is blocked and the unblocked `h22` flow should reroute via `s5–s1–s3`. MAC file: `/tmp/demo14_h21_mac.txt`; normal HTTP log/PID: `/tmp/demo14_normal_h22_h7.log` and `/tmp/demo14_normal_h22_h7.pid`; server log/PID: `/tmp/demo14_h7_http.log` and `/tmp/demo14_h7_http.pid`. Restore the isolated link after the test with `link s3 s5 up`, then UNBLOCK `h21`.
+14. `demo_14_block_reroute_normal_http_h21_to_vip.mn` — starts normal HTTP from `h21` to Web/API VIP `10.10.20.100:5000` every 2 seconds (30 requests max), plus a bounded SYN test from `h2` to backup `h18:5000` (10 SYN/s, max 20s). Both paths use `s1–s5`. While the attack is active, BLOCK `h2` from Security/control; the unblocked `h21` HTTP flow should reroute via `s5–s3–s1–s2`. MAC file: `/tmp/demo14_h2_mac.txt`; HTTP log/PID: `/tmp/demo14_normal_h21_vip.log` and `/tmp/demo14_normal_h21_vip.pid`.
 
 ### Demo 12: تنفيذ BLOCK والتحقق من rerouting
 
@@ -55,17 +55,17 @@ curl -sS 'http://127.0.0.1:8080/topology/paths?source=10.10.20.19&destination=10
 
 ### Demo 14: BLOCK الهجوم وإعادة توجيه HTTP الطبيعي
 
-شغّلي Demo 14 من `mininet>`، ثم من Terminal منفصل على جهاز Ryu أثناء نافذة SYN التي تدوم حتى 20 ثانية نفّذي:
+شغّلي الديمو من `mininet>`، ثم من Terminal منفصل على جهاز Ryu أثناء نافذة SYN التي تدوم حتى 20 ثانية نفّذي BLOCK لـ`h2` (وليس `h21`):
 
 ```shell
-H21_MAC=$(cat /tmp/demo14_h21_mac.txt)
+H2_MAC=$(cat /tmp/demo14_h2_mac.txt)
 curl -i -X POST http://127.0.0.1:8080/network/action \
   -H 'Content-Type: application/json' \
   -H "X-SecureIoT-Token: $SECUREIOT_CONTROL_TOKEN" \
-  -d "{\"action\":\"BLOCK_DEVICE\",\"mac\":\"$H21_MAC\",\"host_ip\":\"10.10.50.21\",\"request_id\":\"DEMO14-BLOCK-H21-$(date +%s)\",\"reason\":\"controlled demo 14 link-failure reroute\",\"attack_flow\":{\"src_ip\":\"10.10.50.21\",\"dst_ip\":\"10.10.10.7\",\"ip_proto\":6,\"dst_port\":80}}"
+  -d "{\"action\":\"BLOCK_DEVICE\",\"mac\":\"$H2_MAC\",\"host_ip\":\"10.10.20.2\",\"request_id\":\"DEMO14-BLOCK-H2-$(date +%s)\",\"reason\":\"controlled demo 14 normal-flow reroute\",\"attack_flow\":{\"src_ip\":\"10.10.20.2\",\"dst_ip\":\"10.10.20.8\",\"ip_proto\":6,\"dst_port\":5000}}"
 ```
 
-راقبي `/tmp/demo14_normal_h22_h7.log` في Mininet وسجّلي `GET /controller/resilience`. النتيجة المطلوبة هي flow طبيعي غير محظور `10.10.50.22 → 10.10.10.7` مع `rerouted > 0` ومسار بديل لا يحتوي `(3,5)`. بعد الاختبار أعيدي اللينك يدويًا؛ UNBLOCK وحده لا يعيد link المعزول تلقائيًا.
+راقبي `/tmp/demo14_normal_h21_vip.log` من Mininet وافحصي `GET /controller/resilience`. المطلوب ظهور flow غير محظور من `10.10.50.21` إلى `10.10.20.100` مع `rerouted > 0` ومسار بديل لا يمر عبر `(1,5)`. بعد الاختبار، أعيدي وصلة `s1–s5` إلى وضعها الطبيعي من Mininet بـ`link s1 s5 up` ثم اعملي UNBLOCK لـ`h2`.
 
 ## إيقاف الحركة الطويلة
 
@@ -83,8 +83,7 @@ h2 sh -c 'kill "$(cat /tmp/demo10_tcp_100.pid)" 2>/dev/null || true'
 h2 sh -c 'kill "$(cat /tmp/demo11_tcp_5000.pid)" 2>/dev/null || true'
 h19 sh -c 'kill "$(cat /tmp/demo12_normal_h19_vip.pid)" 2>/dev/null || true'
 h2 sh -c 'kill "$(cat /tmp/demo12_attack_h2_h18.pid)" 2>/dev/null || true'
-h22 sh -c 'kill "$(cat /tmp/demo14_normal_h22_h7.pid)" 2>/dev/null || true'
-h7 sh -c 'kill "$(cat /tmp/demo14_h7_http.pid)" 2>/dev/null || true'
+h21 sh -c 'kill "$(cat /tmp/demo14_normal_h21_vip.pid)" 2>/dev/null || true'
 ```
 
 ## متابعة Load Balancer وFlow stats
