@@ -20,7 +20,7 @@ source ./demos/<demo-file>.mn
 7. `demo_07_persistent_employee_flow.mn` — ping مستمر من `h21` إلى `h22`.
 8. `demo_08_ssh_it_admin.mn` — SSH من `h36` و`h37` إلى VIP `h38:2222`.
 9. `demo_09_attack_from_server_and_loadbalancer_simultaneous.mn` — هجوم متزامن من `h2` و`h38` إلى `h21:5000` لمدة 20 ثانية.
-10. `demo_10_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — يبدأ حركة HTTP طبيعية خفيفة من `h19` إلى VIP `10.10.20.100:5000/health` مرة كل 5 ثوانٍ، ثم يبدأ بعد 4 ثوانٍ اختبارًا محدودًا من `h2` إلى `h18:5000` (100 TCP SYN بفاصل 200ms؛ حوالي 20 ثانية). الحركة الطبيعية تعمل بالخلفية حتى إيقافها؛ سجلها `/tmp/demo10_normal_h19_vip.log` وPID في `/tmp/demo10_normal_h19_vip.pid`. سجل الاختبار `/tmp/demo10_tcp_100.log` وPID في `/tmp/demo10_tcp_100.pid`. لملاحظة rerouting، شغّلي BLOCK لـ`h2` من Security/control بينما الحركة تعمل؛ لا تحظري `h19`. MAC الخاص بـ`h2` يُحفظ في `/tmp/demo10_h2_mac.txt`.
+10. `demo_10_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — يرسل طلب HTTP طبيعيًا واحدًا من `h19` إلى VIP `10.10.20.100:5000/health` قبل الاختبار، ثم يرسل طلبًا ثانيًا بعد 12 ثانية من بدء الديمو. يبدأ بعد 4 ثوانٍ اختبار محدود من `h2` إلى `h18:5000` (100 TCP SYN بفاصل 200ms؛ نحو 20 ثانية)، ما يترك قرابة 8 ثوانٍ لتفعيل BLOCK لـ`h2` من Security/control قبل الطلب الثاني ومقارنة النتيجة قبل/بعد rerouting. لا تحظري `h19`. سجل الطلبين `/tmp/demo10_normal_h19_vip.log` وPID في `/tmp/demo10_normal_h19_vip.pid`؛ سجل الاختبار `/tmp/demo10_tcp_100.log` وPID في `/tmp/demo10_tcp_100.pid`. MAC الخاص بـ`h2` يُحفظ في `/tmp/demo10_h2_mac.txt`.
 11. `demo_11_long_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn` — 5000 TCP SYN packets من `h2` إلى `h18:5000`، بمعدل نحو 5 packets/ثانية (حوالي 16 دقيقة و40 ثانية). يعمل في الخلفية؛ السجل `/tmp/demo11_tcp_5000.log` والـPID في `/tmp/demo11_tcp_5000.pid`.
 12. `demo_12_block_reroute_normal_http.mn` — يبدأ HTTP طبيعيًا كل ثانيتين من `h19` إلى VIP `10.10.20.100:5000`، وبعدها بأربع ثوانٍ يبدأ هجومًا محدودًا من `h2` إلى `h18:5000` (100 SYN بمدة قصوى 20 ثانية). الـflow الطبيعي `h19 → VIP` لا يستخدم المهاجم أو الخادم المستهدف كطرف، ويمر في المسار المرصود عبر `s5–s1–s2`؛ أما هجوم `h2 → h18` فيستخدم وصلة `s1–s5`. شغّلي BLOCK من Security أثناء الهجوم، باستخدام نفس مسار القرار الذي يعمل عندك. يحفظ الديمو MAC الخاص بـ`h2` في `/tmp/demo12_h2_mac.txt`.
 
@@ -57,7 +57,7 @@ curl -sS 'http://127.0.0.1:8080/topology/paths?source=10.10.20.19&destination=10
 h21 pkill -f 'ping -c 1 -W 1 10.10.50.22'
 ```
 
-لإيقاف الحركة الخلفية في Demo 10 أو Demo 11 قبل اكتمالها، من `mininet>`:
+لإيقاف العملية الخلفية في Demo 10 أو Demo 11 قبل اكتمالها، من `mininet>`:
 
 ```text
 h19 sh -c 'kill "$(cat /tmp/demo10_normal_h19_vip.pid)" 2>/dev/null || true'
