@@ -62,7 +62,7 @@ H21_MAC=$(cat /tmp/demo14_h21_mac.txt)
 curl -i -X POST http://127.0.0.1:8080/network/action \
   -H 'Content-Type: application/json' \
   -H "X-SecureIoT-Token: $SECUREIOT_CONTROL_TOKEN" \
-  -d "{\\\"action\\\":\\\"BLOCK_DEVICE\\\",\\\"mac\\\":\\\"$H21_MAC\\\",\\\"host_ip\\\":\\\"10.10.50.21\\\",\\\"request_id\\\":\\\"DEMO14-BLOCK-H21-$(date +%s)\\\",\\\"reason\\\":\\\"controlled demo 14 link-failure reroute\\\",\\\"attack_flow\\\":{\\\"src_ip\\\":\\\"10.10.50.21\\\",\\\"dst_ip\\\":\\\"10.10.10.7\\\",\\\"ip_proto\\\":6,\\\"dst_port\\\":80}}"
+  -d "{\"action\":\"BLOCK_DEVICE\",\"mac\":\"$H21_MAC\",\"host_ip\":\"10.10.50.21\",\"request_id\":\"DEMO14-BLOCK-H21-$(date +%s)\",\"reason\":\"controlled demo 14 link-failure reroute\",\"attack_flow\":{\"src_ip\":\"10.10.50.21\",\"dst_ip\":\"10.10.10.7\",\"ip_proto\":6,\"dst_port\":80}}"
 ```
 
 راقبي `/tmp/demo14_normal_h22_h7.log` في Mininet وسجّلي `GET /controller/resilience`. النتيجة المطلوبة هي flow طبيعي غير محظور `10.10.50.22 → 10.10.10.7` مع `rerouted > 0` ومسار بديل لا يحتوي `(3,5)`. بعد الاختبار أعيدي اللينك يدويًا؛ UNBLOCK وحده لا يعيد link المعزول تلقائيًا.
@@ -75,7 +75,7 @@ curl -i -X POST http://127.0.0.1:8080/network/action \
 h21 pkill -f 'ping -c 1 -W 1 10.10.50.22'
 ```
 
-لإيقاف العملية الخلفية في Demo 10 أو Demo 11 قبل اكتمالها، من `mininet>`:
+لإيقاف العمليات الخلفية في Demo 10 أو Demo 11 أو Demo 14 قبل اكتمالها، من `mininet>`:
 
 ```text
 h19 sh -c 'kill "$(cat /tmp/demo10_normal_h19_vip.pid)" 2>/dev/null || true'
@@ -83,6 +83,8 @@ h2 sh -c 'kill "$(cat /tmp/demo10_tcp_100.pid)" 2>/dev/null || true'
 h2 sh -c 'kill "$(cat /tmp/demo11_tcp_5000.pid)" 2>/dev/null || true'
 h19 sh -c 'kill "$(cat /tmp/demo12_normal_h19_vip.pid)" 2>/dev/null || true'
 h2 sh -c 'kill "$(cat /tmp/demo12_attack_h2_h18.pid)" 2>/dev/null || true'
+h22 sh -c 'kill "$(cat /tmp/demo14_normal_h22_h7.pid)" 2>/dev/null || true'
+h7 sh -c 'kill "$(cat /tmp/demo14_h7_http.pid)" 2>/dev/null || true'
 ```
 
 ## متابعة Load Balancer وFlow stats
