@@ -1,0 +1,9 @@
+# Demo 13: sparse normal ping flow + a short, rate-limited SYN test.
+# Run inside Mininet CLI: source ./demos/demo_13_ping_h20_to_h10_attack_h21_to_h7.mn
+# Normal flow: h20 -> h10, one ping every 30 seconds (5 probes total).
+# Test flow: h21 -> h7 TCP/80, limited to 10 SYN packets/s for 5 seconds.
+
+h20 sh -c 'if ! command -v ping >/dev/null 2>&1; then echo "ping is required on h20"; else if [ -f /tmp/demo13_h20_to_h10.pid ] && kill -0 "$(cat /tmp/demo13_h20_to_h10.pid)" 2>/dev/null; then echo "Demo 13 ping flow already running: PID=$(cat /tmp/demo13_h20_to_h10.pid)"; else (for i in $(seq 1 5); do date +%T; ping -c 1 -W 2 10.10.10.10; if [ "$i" -lt 5 ]; then sleep 30; fi; done) > /tmp/demo13_h20_to_h10.log 2>&1 & echo $! > /tmp/demo13_h20_to_h10.pid; echo "Started 5 sparse pings: h20 -> h10, 30s apart; PID=$(cat /tmp/demo13_h20_to_h10.pid); log=/tmp/demo13_h20_to_h10.log"; fi; fi'
+
+h21 sh -c 'cat /sys/class/net/h21-eth0/address > /tmp/demo13_h21_mac.txt; echo "Test host h21 MAC saved to /tmp/demo13_h21_mac.txt: $(cat /tmp/demo13_h21_mac.txt)"'
+attack h21 syn_flood h7 80 10 5
