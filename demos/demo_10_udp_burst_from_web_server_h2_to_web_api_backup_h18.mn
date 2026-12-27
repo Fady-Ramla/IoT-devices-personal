@@ -1,1 +1,10 @@
-h2 sh -c 'hping3 -S -p 5000 -c 100 -i u200000 10.10.20.8 > /tmp/demo10_tcp_100.log 2>&1 & echo $! > /tmp/demo10_tcp_100.pid; echo "Started demo 10: 100 TCP SYN packets to h18:5000; PID=$(cat /tmp/demo10_tcp_100.pid); log=/tmp/demo10_tcp_100.log"'
+# Demo 10: low-rate normal HTTP flow + bounded h2 -> h18 SYN burst.
+# Run with: source ./demos/demo_10_udp_burst_from_web_server_h2_to_web_api_backup_h18.mn
+# Normal flow: h19 -> VIP; test flow: h2 -> h18:5000.
+# Start normal HTTP first, then the bounded SYN burst after 4 seconds.
+# Trigger BLOCK_DEVICE for h2 through the Security/control path while both flows
+# are active to observe rerouting. Do not block h19.
+
+h19 sh -c 'if ! command -v curl >/dev/null 2>&1; then echo "curl is required on h19"; else if [ -f /tmp/demo10_normal_h19_vip.pid ] && kill -0 "$(cat /tmp/demo10_normal_h19_vip.pid)" 2>/dev/null; then echo "Demo 10 normal HTTP flow already running: PID=$(cat /tmp/demo10_normal_h19_vip.pid)"; else (while true; do date +%T; curl -4 -sS --connect-timeout 2 --max-time 4 -o /dev/null -w "HTTP %{http_code} time=%{time_total}s\\n" http://10.10.20.100:5000/health; sleep 5; done) > /tmp/demo10_normal_h19_vip.log 2>&1 & echo $! > /tmp/demo10_normal_h19_vip.pid; echo "Started low-rate normal HTTP flow: h19 -> VIP 10.10.20.100:5000 every 5s; PID=$(cat /tmp/demo10_normal_h19_vip.pid); log=/tmp/demo10_normal_h19_vip.log"; fi; fi'
+
+h2 sh -c 'cat /sys/class/net/h2-eth0/address > /tmp/demo10_h2_mac.txt; echo "Test host h2 MAC saved to /tmp/demo10_h2_mac.txt: $(cat /tmp/demo10_h2_mac.txt)"; if ! command -v hping3 >/dev/null 2>&1; then echo "hping3 is required on h2; normal flow remains running"; else (sleep 4; timeout --signal=TERM --kill-after=1s 20s hping3 -S -p 5000 -c 100 -i u200000 10.10.20.8) > /tmp/demo10_tcp_100.log 2>&1 & echo $! > /tmp/demo10_tcp_100.pid; echo "Started bounded test: 100 TCP SYN packets from h2 to h18:5000; PID=$(cat /tmp/demo10_tcp_100.pid); log=/tmp/demo10_tcp_100.log"; fi'
